@@ -303,6 +303,7 @@ func run() int {
 	if *list {
 		if err := output.ShowLocations(httpClient, *jsonOutput); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %s\n", redactDiagnostic(err.Error(), *hideIP, secrets, userIPs))
+			handleClientError(err.Error(), safeIface)
 			return 1
 		}
 		return 0
@@ -425,12 +426,6 @@ func run() int {
 		msg := redactDiagnostic(err.Error(), *hideIP, secrets, userIPs)
 		fmt.Fprintf(os.Stderr, "Error during speed test: %s\n", msg)
 		handleClientError(err.Error(), safeIface)
-		if !*insecure && strings.Contains(msg, "certificate signed by unknown authority") {
-			fmt.Fprintln(os.Stderr, "Hint: System's root CA certificates might be missing or outdated.")
-			fmt.Fprintln(os.Stderr, "Hint: If you trust the network, try the --insecure flag (use with caution).")
-		} else if !*insecure && (strings.Contains(msg, "certificate") || strings.Contains(msg, "tls")) {
-			fmt.Fprintln(os.Stderr, "Hint: If you trust the network, try the --insecure flag (use with caution).")
-		}
 		if canceled {
 			return 130
 		}
@@ -448,7 +443,9 @@ func run() int {
 }
 
 func handleClientError(errMsg string, iface string) {
-	if strings.Contains(errMsg, "failed to find interface") {
+	if strings.Contains(errMsg, "certificate signed by unknown authority") {
+		fmt.Fprintln(os.Stderr, "Hint: Update your CA certificates or set SSL_CERT_FILE to a trusted PEM bundle. Check for HTTPS interception by a proxy or VPN.")
+	} else if strings.Contains(errMsg, "failed to find interface") {
 		fmt.Fprintln(os.Stderr, "Hint: Ensure the specified interface name exists and is correct.")
 	} else if strings.Contains(errMsg, "no suitable IP address found") {
 		fmt.Fprintf(os.Stderr, "Hint: Check if interface %q has an IP address matching the requested family (IPv4/IPv6).\n", iface)

@@ -15,15 +15,21 @@ Use it as a terminal alternative to a browser speed test when you want scriptabl
 
 Download the latest binary for your operating system and CPU architecture from the [GitHub Releases page](https://github.com/mydearniko/speedflare/releases/latest).
 
-Linux and macOS users can install the matching release asset with:
+Linux, macOS and Termux users can install the matching release asset with:
 
 ```bash
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/;s/arm.*/arm/;s/i.86/i386/')
-curl -Lo speedflare "https://github.com/mydearniko/speedflare/releases/latest/download/speedflare_${OS}_${ARCH}"
-chmod +x speedflare
-sudo mv speedflare /usr/local/bin/
+ARCH=$(uname -m | sed 's/^x86_64$/amd64/;s/^aarch64$/arm64/;s/^armv.*/arm/;s/^i.86$/i386/')
+curl -fLo speedflare "https://github.com/mydearniko/speedflare/releases/latest/download/speedflare_${OS}_${ARCH}" &&
+chmod +x speedflare &&
+if [ -n "${TERMUX_VERSION:-}" ]; then
+  mv speedflare "$PREFIX/bin/"
+else
+  sudo mv speedflare /usr/local/bin/
+fi
 ```
+
+On Termux, install or update `ca-certificates` with `pkg install ca-certificates`. When the system trust store is unavailable, Speedflare checks Termux's `$PREFIX/etc/tls/cert.pem` before using its embedded roots. To select the bundle explicitly (also works on v1.4.0), run `SSL_CERT_FILE="$PREFIX/etc/tls/cert.pem" speedflare`. This keeps TLS verification enabled.
 
 ### Go Install
 

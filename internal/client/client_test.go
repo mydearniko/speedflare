@@ -1,16 +1,76 @@
 package client
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/gwatts/rootcerts"
 )
+
+func TestRootCAFallback(t *testing.T) {
+	t.Setenv("SSL_CERT_FILE", "")
+	t.Setenv("SSL_CERT_DIR", "")
+	t.Setenv("TERMUX_VERSION", "0.118.0")
+	prefix := t.TempDir()
+	t.Setenv("PREFIX", prefix)
+
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	privateCA := server.Certificate()
+	publicCA := rootcerts.CertsByTrust(rootcerts.ServerTrustedDelegator)[0].X509Cert()
+	checkTrust := func(t *testing.T, pool *x509.CertPool, cert *x509.Certificate, trusted bool) {
+		t.Helper()
+		_, err := cert.Verify(x509.VerifyOptions{Roots: pool, CurrentTime: cert.NotBefore.Add(time.Second)})
+		var unknown x509.UnknownAuthorityError
+		if trusted && err != nil || !trusted && !errors.As(err, &unknown) {
+			t.Fatalf("%s: trusted=%t, verification error: %v", cert.Subject, trusted, err)
+		}
+	}
+
+	// A Linux binary in a filesystem without /etc/ssl gets an empty, non-nil pool.
+	for _, system := range []*x509.CertPool{nil, x509.NewCertPool()} {
+		roots := rootsWithFallback(system)
+		checkTrust(t, roots, publicCA, true)
+		checkTrust(t, roots, privateCA, false)
+	}
+
+	path := filepath.Join(prefix, "etc", "tls", "cert.pem")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: privateCA.Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	roots := rootsWithFallback(x509.NewCertPool())
+	checkTrust(t, roots, privateCA, true)
+	checkTrust(t, roots, publicCA, false)
+
+	system := x509.NewCertPool()
+	system.AddCert(publicCA)
+	checkTrust(t, rootsWithFallback(system), privateCA, false)
+	for _, key := range []string{"SSL_CERT_FILE", "SSL_CERT_DIR"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, filepath.Join(prefix, "missing"))
+			roots := rootsWithFallback(x509.NewCertPool())
+			checkTrust(t, roots, publicCA, false)
+			checkTrust(t, roots, privateCA, false)
+		})
+	}
+	t.Setenv("TERMUX_VERSION", "")
+	checkTrust(t, rootsWithFallback(x509.NewCertPool()), privateCA, false)
+}
 
 func TestLocalAddrsResolveNetworkPreferenceDualStackDoesNotForceIPv6(t *testing.T) {
 	addrs := selectInterfaceAddrs([]net.Addr{

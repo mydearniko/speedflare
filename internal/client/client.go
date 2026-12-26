@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -61,23 +63,31 @@ const (
 	familyGraceTimeout     = 750 * time.Millisecond
 )
 
-var (
-	rootCAsOnce   sync.Once
-	sharedRootCAs *x509.CertPool
-)
+// Share the read-only pool across the trace request, DoH and all colo probes.
+var defaultRootCAs = sync.OnceValue(func() *x509.CertPool {
+	system, _ := x509.SystemCertPool()
+	return rootsWithFallback(system)
+})
 
-// defaultRootCAs returns a process-wide shared pool built from OS roots, falling
-// back to embedded Mozilla roots only when OS roots are unavailable. Building the
-// pool once avoids re-reading and re-parsing system roots for every client/probe.
-func defaultRootCAs() *x509.CertPool {
-	rootCAsOnce.Do(func() {
-		if pool, err := x509.SystemCertPool(); err == nil && pool != nil {
-			sharedRootCAs = pool
-			return
+func rootsWithFallback(system *x509.CertPool) *x509.CertPool {
+	// An explicitly configured trust store must not be widened, even if empty.
+	if os.Getenv("SSL_CERT_FILE") != "" || os.Getenv("SSL_CERT_DIR") != "" {
+		return system
+	}
+	// Unix can return an empty pool without an error. Equal distinguishes it
+	// from native Windows/macOS verifiers, which also expose no Subjects.
+	fallback := x509.NewCertPool()
+	if system != nil && !system.Equal(fallback) {
+		return system
+	}
+	// Linux release binaries don't search Termux's ca-certificates path.
+	if prefix := os.Getenv("PREFIX"); os.Getenv("TERMUX_VERSION") != "" && filepath.IsAbs(prefix) {
+		pem, err := os.ReadFile(filepath.Join(prefix, "etc", "tls", "cert.pem"))
+		if err == nil && fallback.AppendCertsFromPEM(pem) {
+			return fallback
 		}
-		sharedRootCAs = rootcerts.ServerCertPool()
-	})
-	return sharedRootCAs
+	}
+	return rootcerts.ServerCertPool()
 }
 
 // resolveCache deduplicates DNS work for a single HTTP client. Without it every
