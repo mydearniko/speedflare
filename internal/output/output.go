@@ -1,7 +1,9 @@
 package output
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,11 +29,21 @@ func PrintHeader(jsonOutput bool, version string) {
 	cyan.Printf("\n    speedflare v%s\n\n", version)
 }
 
-func ShowLocations(client *http.Client, jsonOutput bool) {
+func writeStdout(b []byte) error {
+	n, err := os.Stdout.Write(b)
+	if err != nil {
+		return err
+	}
+	if n != len(b) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
+func ShowLocations(client *http.Client, jsonOutput bool) error {
 	locs, err := location.FetchLocations(client)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error fetching locations: %v\n", err)
-		return
+		return fmt.Errorf("fetching locations: %w", err)
 	}
 
 	slices.SortFunc(locs, func(a, b data.Location) int {
@@ -44,11 +56,9 @@ func ShowLocations(client *http.Client, jsonOutput bool) {
 	if jsonOutput {
 		jsonData, err := json.MarshalIndent(locs, "", "  ")
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error marshaling locations to JSON: %v\n", err)
-			return
+			return fmt.Errorf("marshaling locations to JSON: %w", err)
 		}
-		fmt.Println(string(jsonData))
-		return
+		return writeStdout(append(jsonData, '\n'))
 	}
 
 	maxIATA := len("IATA")
@@ -72,19 +82,20 @@ func ShowLocations(client *http.Client, jsonOutput bool) {
 
 	headerFmt := fmt.Sprintf("%%-%d.%ds %%-%d.%ds %%-%d.%ds %%-%d.%ds\n",
 		maxIATA, maxIATA, maxCity, maxCity, maxCountry, maxCountry, maxRegion, maxRegion)
-	lineFmt := fmt.Sprintf("%%-%d.%ds %%-%d.%ds %%-%d.%ds %%-%d.%ds\n",
-		maxIATA, maxIATA, maxCity, maxCity, maxCountry, maxCountry, maxRegion, maxRegion)
+	lineFmt := headerFmt
 
-	fmt.Fprintf(os.Stdout, headerFmt, "IATA", "City", "Country", "Region")
-	fmt.Fprintf(os.Stdout, "%s %s %s %s\n",
+	var b strings.Builder
+	fmt.Fprintf(&b, headerFmt, "IATA", "City", "Country", "Region")
+	fmt.Fprintf(&b, "%s %s %s %s\n",
 		strings.Repeat("-", maxIATA),
 		strings.Repeat("-", maxCity),
 		strings.Repeat("-", maxCountry),
 		strings.Repeat("-", maxRegion),
 	)
 	for _, loc := range locs {
-		fmt.Fprintf(os.Stdout, lineFmt, loc.IATA, loc.City, loc.CCA2, loc.Region)
+		fmt.Fprintf(&b, lineFmt, loc.IATA, loc.City, loc.CCA2, loc.Region)
 	}
+	return writeStdout([]byte(b.String()))
 }
 
 func PrintClientInfo(trace map[string]string, jsonOutput bool, hideIP bool) {
@@ -111,13 +122,21 @@ func PrintClientInfo(trace map[string]string, jsonOutput bool, hideIP bool) {
 }
 
 func formatServerLine(server data.Server) string {
-	line := fmt.Sprintf("Server: %s, %s (%s) [%.4f, %.4f]",
-		server.City,
-		server.Country,
-		server.IATA,
-		server.Lat,
-		server.Lon,
-	)
+	name := server.City
+	if server.Country != "" {
+		if name != "" {
+			name += ", "
+		}
+		name += server.Country
+	}
+
+	var line string
+	if name != "" {
+		line = fmt.Sprintf("Server: %s (%s) [%.4f, %.4f]",
+			name, server.IATA, server.Lat, server.Lon)
+	} else {
+		line = fmt.Sprintf("Server: %s", server.IATA)
+	}
 	if server.IP != "" {
 		line += fmt.Sprintf(" [%s]", server.IP)
 	}
@@ -138,7 +157,7 @@ func PrintConnectionInfo(trace map[string]string, server data.Server, jsonOutput
 	}
 }
 
-func SelectServer(servers []data.Server) int {
+func SelectServer(servers []data.Server) (int, error) {
 	cyan := color.New(color.FgCyan).SprintFunc()
 	fmt.Printf("%s This network seems to be fragmented, please choose a datacenter:\n", cyan("✓"))
 
@@ -154,8 +173,8 @@ func SelectServer(servers []data.Server) int {
 
 	// 2. Generate dynamic templates with fixed width padding
 	// Logic: {{ printf "%s," .City | printf "%-Ns" }} adds the comma, then pads to N width
-	activeTpl := fmt.Sprintf(`{{ "▸" | cyan }} {{ printf "%%s," .City | printf "%%-%ds" | cyan }} {{ .Country | cyan }} ({{ .IATA | cyan }}){{ if .HasDistance }} [{{ .Distance | printf "%%.0f" }} km]{{ end }}{{ if .IP }} [{{ .IP | cyan }}]{{ end }}`, padWidth)
-	inactiveTpl := fmt.Sprintf(`  {{ printf "%%s," .City | printf "%%-%ds" }} {{ .Country }} ({{ .IATA }}){{ if .HasDistance }} [{{ .Distance | printf "%%.0f" }} km]{{ end }}{{ if .IP }} [{{ .IP }}]{{ end }}`, padWidth)
+	activeTpl := fmt.Sprintf(`{{ "▸" | cyan }} {{ if .City }}{{ printf "%%s," .City | printf "%%-%ds" | cyan }} {{ .Country | cyan }} ({{ .IATA | cyan }}){{ else }}{{ .IATA | cyan }}{{ end }}{{ if .HasDistance }} [{{ .Distance | printf "%%.0f" }} km]{{ end }}{{ if .IP }} [{{ .IP | cyan }}]{{ end }}`, padWidth)
+	inactiveTpl := fmt.Sprintf(`  {{ if .City }}{{ printf "%%s," .City | printf "%%-%ds" }} {{ .Country }} ({{ .IATA }}){{ else }}{{ .IATA }}{{ end }}{{ if .HasDistance }} [{{ .Distance | printf "%%.0f" }} km]{{ end }}{{ if .IP }} [{{ .IP }}]{{ end }}`, padWidth)
 
 	templates := &promptui.SelectTemplates{
 		Label:    "{{ . }}",
@@ -175,10 +194,10 @@ func SelectServer(servers []data.Server) int {
 
 	i, _, err := prompt.Run()
 	if err != nil {
-		if err == promptui.ErrInterrupt {
-			os.Exit(0)
+		if errors.Is(err, promptui.ErrInterrupt) {
+			return 0, context.Canceled
 		}
-		return 0
+		return 0, err
 	}
 
 	// Move cursor up one line and clear
@@ -188,26 +207,35 @@ func SelectServer(servers []data.Server) int {
 	s := servers[i]
 	fmt.Printf("%s %s\n", green("✓"), formatServerLine(s))
 
-	return i
+	return i, nil
 }
 
-func OutputJSON(results *data.TestResult) {
-	jsonData, _ := json.MarshalIndent(results, "", "  ")
-	fmt.Println(string(jsonData))
+func OutputJSON(results *data.TestResult) error {
+	jsonData, err := json.MarshalIndent(results, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeStdout(append(jsonData, '\n'))
 }
 
-func PrintLatencyInfo(latency *data.LatencyResult, jsonOutput bool) {
+func PrintLatencyInfo(stats data.Stats, jsonOutput bool) error {
 	if jsonOutput {
-		return
+		return nil
 	}
 	green := color.New(color.FgGreen).SprintFunc()
-	fmt.Printf("%s Latency: %.2f ms (Jitter: %.2f ms, Min: %.2f ms, Max: %.2f ms)\n",
+	method := ""
+	if stats.Method != "" {
+		method = fmt.Sprintf(" [%s]", stats.Method)
+	}
+	_, err := fmt.Fprintf(os.Stdout, "%s Latency: %.2f ms (Jitter: %.2f ms, Min: %.2f ms, Max: %.2f ms)%s\n",
 		green("✓"),
-		latency.Avg,
-		latency.Jitter,
-		latency.Min,
-		latency.Max,
+		stats.Value,
+		stats.Jitter,
+		stats.Min,
+		stats.Max,
+		method,
 	)
+	return err
 }
 
 func ProgressReporter(name string, done <-chan struct{}, jsonOutput bool, renderStatus func() string) {

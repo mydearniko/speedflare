@@ -2,24 +2,16 @@ package app
 
 import (
 	"context"
-	cryptorand "crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
-	"math"
-	"math/rand/v2"
-	"net"
 	"net/http"
-	"os"
-	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/fatih/color"
-
 	"github.com/mydearniko/speedflare/internal/client"
 	"github.com/mydearniko/speedflare/internal/data"
 	"github.com/mydearniko/speedflare/internal/location"
@@ -27,24 +19,12 @@ import (
 )
 
 const (
-	speedTestWarmup             = 1500 * time.Millisecond
-	speedTestMeasure            = 8 * time.Second
-	speedTestHardTimeout        = 20 * time.Second
-	speedTestLiveWindow         = 1200 * time.Millisecond
-	speedTestLiveRollingMin     = 500 * time.Millisecond
-	speedTestLiveDenominatorMin = 500 * time.Millisecond
-	speedTestLiveBlendHorizon   = 2 * time.Second
-	speedTestLiveSmoothingAlpha = 0.35
-	uploadLiveWindow            = 4 * time.Second
-	uploadLiveRollingMin        = 2 * time.Second
-	uploadLiveDenominatorMin    = 2 * time.Second
-	uploadLiveBlendHorizon      = 5 * time.Second
-	uploadLiveSmoothingAlpha    = 0.08
-	speedTestRetryDelay         = 200 * time.Millisecond
-	uploadRequestBytes          = 32 * 1024 * 1024
+	speedTestWarmup      = 1500 * time.Millisecond
+	speedTestMeasure     = 8 * time.Second
+	speedTestHardTimeout = 30 * time.Second
+	continuousWatchdog   = 30 * time.Second
+	MaxWorkers           = 256
 )
-
-var latencyProbeURL = "https://speed.cloudflare.com/cdn-cgi/trace"
 
 type TestMode uint8
 
@@ -69,74 +49,30 @@ type RunOptions struct {
 	Continuous        bool
 	DownloadLimitMbps float64
 	UploadLimitMbps   float64
+	Context           context.Context
 }
 
-type throughputRecorder struct {
-	// Typed atomics keep these counters 64-bit aligned on 32-bit ARM/Android,
-	// which avoids "unaligned 64-bit atomic operation" panics in Termux.
-	totalBytes    atomic.Int64
-	measuredBytes atomic.Int64
-	firstByteNs   atomic.Int64
-
-	start       time.Time
-	warmup      time.Duration
-	measure     time.Duration
-	firstByteCh chan struct{}
+func (m TestMode) runsLatency() bool {
+	return m == TestModeDefault || m == TestModeLatencyOnly || m == TestModeBidirectional
+}
+func (m TestMode) runsDownload() bool {
+	return m == TestModeDefault || m == TestModeDownloadOnly || m == TestModeBidirectional
+}
+func (m TestMode) runsUpload() bool {
+	return m == TestModeDefault || m == TestModeUploadOnly || m == TestModeBidirectional
 }
 
-type throughputSummary struct {
-	mbps   float64
-	dataMB float64
-}
-
-type liveSpeedSample struct {
-	at         time.Time
-	totalBytes int64
-}
-
-type liveSpeedEstimator struct {
-	recorder *throughputRecorder
-	config   liveSpeedEstimatorConfig
-	samples  []liveSpeedSample
-	lastMbps float64
-	hasLast  bool
-}
-
-type liveSpeedEstimatorConfig struct {
-	window         time.Duration
-	rollingMin     time.Duration
-	denominatorMin time.Duration
-	blendHorizon   time.Duration
-	smoothingAlpha float64
-}
-
-var defaultLiveSpeedEstimatorConfig = liveSpeedEstimatorConfig{
-	window:         speedTestLiveWindow,
-	rollingMin:     speedTestLiveRollingMin,
-	denominatorMin: speedTestLiveDenominatorMin,
-	blendHorizon:   speedTestLiveBlendHorizon,
-	smoothingAlpha: speedTestLiveSmoothingAlpha,
-}
-
-var uploadLiveSpeedEstimatorConfig = liveSpeedEstimatorConfig{
-	window:         uploadLiveWindow,
-	rollingMin:     uploadLiveRollingMin,
-	denominatorMin: uploadLiveDenominatorMin,
-	blendHorizon:   uploadLiveBlendHorizon,
-	smoothingAlpha: uploadLiveSmoothingAlpha,
-}
-
-// Throughput tests manage cancellation explicitly, so they must not inherit the
-// generic client-wide deadline used by setup requests.
+// throughputClient drops the setup-wide timeout; throughput lifetime is governed
+// by explicit contexts and redirects are never followed.
 func throughputClient(base *http.Client) *http.Client {
-	if base == nil {
-		return base
+	c := http.Client{}
+	if base != nil {
+		c = *base
 	}
-
-	clone := *base
-	clone.Timeout = 0
-	clone.Transport = throughputRoundTripper(base.Transport)
-	return &clone
+	c.Timeout = 0
+	c.Transport = throughputRoundTripper(c.Transport)
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &c
 }
 
 func throughputRoundTripper(rt http.RoundTripper) http.RoundTripper {
@@ -144,9 +80,14 @@ func throughputRoundTripper(rt http.RoundTripper) http.RoundTripper {
 	case *http.Transport:
 		return throughputTransport(t)
 	case *client.BrowserTransport:
+		if t == nil {
+			return throughputTransport(nil)
+		}
 		clone := *t
 		clone.Transport = throughputTransport(t.Transport)
 		return &clone
+	case nil:
+		return throughputTransport(nil)
 	default:
 		return rt
 	}
@@ -154,240 +95,35 @@ func throughputRoundTripper(rt http.RoundTripper) http.RoundTripper {
 
 func throughputTransport(base *http.Transport) *http.Transport {
 	if base == nil {
-		return nil
+		base = http.DefaultTransport.(*http.Transport)
 	}
-
 	clone := base.Clone()
 	clone.ForceAttemptHTTP2 = false
 	clone.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	p := new(http.Protocols)
+	p.SetHTTP1(true)
+	clone.Protocols = p
+	if clone.TLSClientConfig != nil {
+		clone.TLSClientConfig.NextProtos = nil
+	}
 	return clone
 }
 
-func waitForRetry(ctx context.Context) bool {
-	timer := time.NewTimer(speedTestRetryDelay)
-	defer timer.Stop()
-
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
+func RunSpeedTest(c *http.Client, opts RunOptions) (*data.TestResult, error) {
+	if opts.Workers > MaxWorkers {
+		return nil, fmt.Errorf("workers (%d) exceed maximum %d", opts.Workers, MaxWorkers)
 	}
-}
-
-func newThroughputRecorder(start time.Time, warmup, measure time.Duration) *throughputRecorder {
-	recorder := &throughputRecorder{
-		start:       start,
-		warmup:      warmup,
-		measure:     measure,
-		firstByteCh: make(chan struct{}),
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	recorder.firstByteNs.Store(-1)
-	return recorder
-}
-
-func (r *throughputRecorder) Add(n int) {
-	if n <= 0 {
-		return
-	}
-
-	r.totalBytes.Add(int64(n))
-
-	elapsedNs := time.Since(r.start).Nanoseconds()
-	firstByteNs := r.firstByteNs.Load()
-	if firstByteNs < 0 {
-		if r.firstByteNs.CompareAndSwap(-1, elapsedNs) {
-			close(r.firstByteCh)
-			firstByteNs = elapsedNs
-		} else {
-			firstByteNs = r.firstByteNs.Load()
-		}
-	}
-
-	measurementStartNs := firstByteNs + r.warmup.Nanoseconds()
-	if elapsedNs < measurementStartNs {
-		return
-	}
-
-	if r.measure > 0 {
-		measurementEndNs := measurementStartNs + r.measure.Nanoseconds()
-		if elapsedNs > measurementEndNs {
-			return
-		}
-	}
-
-	r.measuredBytes.Add(int64(n))
-}
-
-func (r *throughputRecorder) summarize(now time.Time) throughputSummary {
-	totalBytes := r.totalBytes.Load()
-	dataMB := float64(totalBytes) / 1e6
-
-	mbps := 0.0
-	measuredBytes := r.measuredBytes.Load()
-	measuredDuration := r.measuredDuration(now)
-	if measuredDuration >= 500*time.Millisecond && measuredBytes > 0 {
-		mbps = (float64(measuredBytes) * 8) / (measuredDuration.Seconds() * 1e6)
-	} else {
-		activeDuration := r.activeDuration(now)
-		if activeDuration > 0 && totalBytes > 0 {
-			mbps = (float64(totalBytes) * 8) / (activeDuration.Seconds() * 1e6)
-		}
-	}
-
-	return throughputSummary{
-		mbps:   mbps,
-		dataMB: dataMB,
-	}
-}
-
-func (r *throughputRecorder) measuredDuration(now time.Time) time.Duration {
-	firstByteNs := r.firstByteNs.Load()
-	if firstByteNs < 0 {
-		return 0
-	}
-
-	elapsedNs := now.Sub(r.start).Nanoseconds()
-	measurementStartNs := firstByteNs + r.warmup.Nanoseconds()
-	if elapsedNs <= measurementStartNs {
-		return 0
-	}
-
-	if r.measure > 0 {
-		measurementEndNs := measurementStartNs + r.measure.Nanoseconds()
-		if elapsedNs > measurementEndNs {
-			elapsedNs = measurementEndNs
-		}
-	}
-
-	return time.Duration(elapsedNs - measurementStartNs)
-}
-
-func (r *throughputRecorder) activeDuration(now time.Time) time.Duration {
-	firstByteNs := r.firstByteNs.Load()
-	if firstByteNs < 0 {
-		return 0
-	}
-
-	elapsedNs := now.Sub(r.start).Nanoseconds()
-	if elapsedNs <= firstByteNs {
-		return 0
-	}
-
-	return time.Duration(elapsedNs - firstByteNs)
-}
-
-func newLiveSpeedEstimator(recorder *throughputRecorder) *liveSpeedEstimator {
-	return newLiveSpeedEstimatorWithConfig(recorder, defaultLiveSpeedEstimatorConfig)
-}
-
-func newLiveSpeedEstimatorWithConfig(recorder *throughputRecorder, config liveSpeedEstimatorConfig) *liveSpeedEstimator {
-	return &liveSpeedEstimator{
-		recorder: recorder,
-		config:   config,
-	}
-}
-
-func (e *liveSpeedEstimator) current(now time.Time) float64 {
-	totalBytes := e.recorder.totalBytes.Load()
-	if totalBytes <= 0 {
-		return 0
-	}
-
-	activeDuration := e.recorder.activeDuration(now)
-	if activeDuration <= 0 {
-		return 0
-	}
-
-	e.samples = append(e.samples, liveSpeedSample{
-		at:         now,
-		totalBytes: totalBytes,
-	})
-	expired := 0
-	for expired < len(e.samples)-1 && now.Sub(e.samples[expired].at) > e.config.window {
-		expired++
-	}
-	if expired > 0 {
-		copy(e.samples, e.samples[expired:])
-		e.samples = e.samples[:len(e.samples)-expired]
-	}
-
-	denominator := activeDuration
-	if denominator < e.config.denominatorMin {
-		denominator = e.config.denominatorMin
-	}
-	estimate := (float64(totalBytes) * 8) / (denominator.Seconds() * 1e6)
-
-	if rollingMbps, ok := e.rollingMbps(now, totalBytes); ok {
-		estimate = rollingMbps
-	}
-
-	measuredDuration := e.recorder.measuredDuration(now)
-	measuredBytes := e.recorder.measuredBytes.Load()
-	if measuredDuration > 0 && measuredBytes > 0 {
-		measuredMbps := (float64(measuredBytes) * 8) / (measuredDuration.Seconds() * 1e6)
-		confidence := measuredDuration.Seconds() / e.config.blendHorizon.Seconds()
-		if confidence > 1 {
-			confidence = 1
-		}
-		estimate = ((1 - confidence) * estimate) + (confidence * measuredMbps)
-	}
-
-	if e.hasLast {
-		estimate = (e.config.smoothingAlpha * estimate) + ((1 - e.config.smoothingAlpha) * e.lastMbps)
-	}
-	e.lastMbps = estimate
-	e.hasLast = true
-
-	if estimate < 0 {
-		return 0
-	}
-	return estimate
-}
-
-func (e *liveSpeedEstimator) rollingMbps(now time.Time, totalBytes int64) (float64, bool) {
-	if len(e.samples) < 2 {
-		return 0, false
-	}
-
-	oldest := e.samples[0]
-	window := now.Sub(oldest.at)
-	if window < e.config.rollingMin {
-		return 0, false
-	}
-
-	deltaBytes := totalBytes - oldest.totalBytes
-	if deltaBytes <= 0 {
-		return 0, false
-	}
-
-	mbps := (float64(deltaBytes) * 8) / (window.Seconds() * 1e6)
-	return mbps, true
-}
-
-func (m TestMode) runsLatency() bool {
-	return m == TestModeDefault || m == TestModeLatencyOnly || m == TestModeBidirectional
-}
-
-func (m TestMode) runsDownload() bool {
-	return m == TestModeDefault || m == TestModeDownloadOnly || m == TestModeBidirectional
-}
-
-func (m TestMode) runsUpload() bool {
-	return m == TestModeDefault || m == TestModeUploadOnly || m == TestModeBidirectional
-}
-
-func RunSpeedTest(client *http.Client, opts RunOptions) (*data.TestResult, error) {
-	trace, err := location.GetServerTrace(client)
+	trace, err := location.GetServerTraceContext(ctx, c)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get server info: %w", err)
 	}
-
 	locs := opts.Locations
 	if len(locs) == 0 {
-		var err error
-		locs, err = location.FetchLocations(client)
-		if err != nil {
+		if locs, err = location.FetchLocationsContext(ctx, c); err != nil {
 			return nil, fmt.Errorf("failed to get locations: %w", err)
 		}
 	}
@@ -396,581 +132,438 @@ func RunSpeedTest(client *http.Client, opts RunOptions) (*data.TestResult, error
 		return nil, err
 	}
 	server.IP = opts.OriginIP
-
 	if !opts.SuppressIntro {
 		output.PrintConnectionInfo(trace, server, opts.JSONOutput, opts.HideIP)
 	}
-
-	resultIP := trace["ip"]
+	ip := trace["ip"]
 	if opts.HideIP {
-		resultIP = "---"
+		ip = "---"
 	}
-
-	result := &data.TestResult{
-		IP:     resultIP,
-		Server: server,
-	}
-
+	result := &data.TestResult{IP: ip, Server: server}
 	if opts.Mode.runsLatency() {
-		latency, err := measureLatency(client, opts.LatencyAttempts)
+		attempts := opts.LatencyAttempts
+		if attempts <= 0 {
+			attempts = 10
+		}
+		stats, err := measureLatency(ctx, c, attempts)
 		if err != nil {
 			return nil, fmt.Errorf("latency test failed: %w", err)
 		}
-		output.PrintLatencyInfo(latency, opts.JSONOutput)
-		result.Latency = data.Stats{
-			Value:  latency.Avg,
-			Jitter: latency.Jitter,
-			Min:    latency.Min,
-			Max:    latency.Max,
+		if err := output.PrintLatencyInfo(stats, opts.JSONOutput); err != nil {
+			return nil, err
 		}
+		result.Latency = stats
 	}
-
 	if opts.Mode == TestModeLatencyOnly {
 		return result, nil
 	}
 	if opts.Mode == TestModeBidirectional {
-		result.Download, result.Upload = runBidirectionalTest(
-			downloadWorker,
-			uploadWorker,
-			client,
-			!opts.SingleConnection,
-			opts.Workers,
-			opts.JSONOutput,
-			opts.Continuous,
-			opts.DownloadLimitMbps,
-			opts.UploadLimitMbps,
-		)
-		return result, nil
+		result.Download, result.Upload, err = runTransfers(ctx, c, opts, true, true)
+	} else {
+		if opts.Mode.runsDownload() {
+			result.Download, _, err = runTransfers(ctx, c, opts, true, false)
+		}
+		if err == nil && opts.Mode.runsUpload() {
+			_, result.Upload, err = runTransfers(ctx, c, opts, false, true)
+		}
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	if opts.Mode.runsDownload() {
-		result.Download = runTest("Download:", downloadWorker, client, !opts.SingleConnection, opts.Workers, opts.JSONOutput, opts.Continuous, opts.DownloadLimitMbps)
+	idle := result.Latency
+	downLabel := "Download"
+	if result.Download.LoadedLatency != nil && result.Download.LoadedLatency == result.Upload.LoadedLatency {
+		downLabel = "Bidirectional"
 	}
-	if opts.Mode.runsUpload() {
-		result.Upload = runTest("Upload:", uploadWorker, client, !opts.SingleConnection, opts.Workers, opts.JSONOutput, opts.Continuous, opts.UploadLimitMbps)
+	for _, item := range []struct {
+		label string
+		s     *data.Speed
+	}{{downLabel, &result.Download}, {"Upload", &result.Upload}} {
+		l := item.s.LoadedLatency
+		if l == nil {
+			continue
+		}
+		if idle.Method != "" && idle.Method == l.Method && idle.Samples > 0 && l.Samples > 0 {
+			delta := l.Value - idle.Value
+			l.DeltaMS = &delta
+		}
+		if opts.JSONOutput || (item.label == "Upload" && l == result.Download.LoadedLatency) {
+			continue
+		}
+		extra := ""
+		if l.DeltaMS != nil {
+			extra = fmt.Sprintf(", Delta: %+.2f ms", *l.DeltaMS)
+		}
+		if _, err := fmt.Printf("%s %s loaded latency: %.2f ms (Jitter: %.2f ms%s)\n", color.New(color.FgGreen).SprintFunc()("✓"), item.label, l.Value, l.Jitter, extra); err != nil {
+			return nil, err
+		}
 	}
-
 	return result, nil
 }
 
-func measureLatency(c *http.Client, latencyAttempts int) (*data.LatencyResult, error) {
-	var transport *http.Transport
-	if t, ok := c.Transport.(*http.Transport); ok {
-		transport = t
-	} else if t, ok := c.Transport.(*client.BrowserTransport); ok {
-		transport = t.Transport
-	} else {
-		return nil, fmt.Errorf("invalid transport type, expected *http.Transport")
-	}
-
-	usesProxy, err := transportUsesProxy(transport, latencyProbeURL)
-	if err != nil {
-		return nil, fmt.Errorf("proxy resolution failed: %w", err)
-	}
-	if usesProxy {
-		return measureHTTPLatency(c, transport, latencyAttempts)
-	}
-
-	return measureDialLatency(transport, latencyAttempts)
+type liveRate struct {
+	at    time.Time
+	total int64
 }
 
-func transportUsesProxy(transport *http.Transport, targetURL string) (bool, error) {
-	if transport == nil || transport.Proxy == nil {
-		return false, nil
+func (r *liveRate) next(m *meter, now time.Time) float64 {
+	v, dt := m.total.Load(), now.Sub(r.at).Seconds()
+	delta := v - r.total
+	r.at, r.total = now, v
+	if dt <= 0 || delta <= 0 {
+		return 0
 	}
-
-	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
-	if err != nil {
-		return false, err
-	}
-
-	proxyURL, err := transport.Proxy(req)
-	if err != nil {
-		return false, err
-	}
-	return proxyURL != nil, nil
+	return float64(delta) * 8 / (dt * 1e6)
 }
 
-func measureDialLatency(transport *http.Transport, attempts int) (*data.LatencyResult, error) {
-	var latencies []float64
-	dialContext := transport.DialContext
-	if dialContext == nil {
-		dialer := &net.Dialer{}
-		dialContext = dialer.DialContext
+func printSpeedLine(name string, s data.Speed) error {
+	if _, err := fmt.Printf("\r\033[K%s %s: %.2f Mbps (Used: %.2f MB)\n", color.New(color.FgGreen).SprintFunc()("✓"), name, s.Mbps, s.DataMB); err != nil {
+		return err
 	}
-
-	for i := 0; i < attempts; i++ {
-		// Increased timeout significantly to 15s.
-		// This handles slow DNS resolution and multiple IP failovers in the custom dialer.
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		start := time.Now()
-		conn, err := dialContext(ctx, "tcp", "speed.cloudflare.com:443")
-		if err != nil {
-			cancel()
-			return nil, fmt.Errorf("failed to dial server: %w", err)
-		}
-		conn.Close()
-		cancel()
-		latency := time.Since(start).Seconds() * 1000 // Convert to milliseconds
-		latencies = append(latencies, latency)
-
-		// Introduce random jitter between attempts (0-50ms)
-		if i < attempts-1 {
-			time.Sleep(time.Duration(rand.IntN(50)) * time.Millisecond)
+	if s.Quality != "" && s.Quality != "ok" {
+		if _, err := fmt.Printf("  Quality: %s\n", s.Quality); err != nil {
+			return err
 		}
 	}
-
-	return summarizeLatencies(latencies), nil
+	for _, w := range s.Warnings {
+		if _, err := fmt.Printf("  Note: %s\n", w); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func measureHTTPLatency(c *http.Client, transport *http.Transport, attempts int) (*data.LatencyResult, error) {
-	var latencies []float64
-
-	for i := 0; i < attempts; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, latencyProbeURL, nil)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		req.Close = true
-
-		transport.CloseIdleConnections()
-		start := time.Now()
-		resp, err := c.Do(req)
-		if err != nil {
-			cancel()
-			return nil, fmt.Errorf("failed to probe server through proxy: %w", err)
-		}
-		latency := time.Since(start).Seconds() * 1000
-
-		_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
-		closeErr := resp.Body.Close()
-		cancel()
-		transport.CloseIdleConnections()
-
-		if readErr != nil {
-			return nil, fmt.Errorf("reading latency probe response: %w", readErr)
-		}
-		if closeErr != nil {
-			return nil, fmt.Errorf("closing latency probe response: %w", closeErr)
-		}
-		if resp.StatusCode >= http.StatusBadRequest {
-			return nil, fmt.Errorf("latency probe returned status %d", resp.StatusCode)
-		}
-
-		latencies = append(latencies, latency)
-
-		if i < attempts-1 {
-			time.Sleep(time.Duration(rand.IntN(50)) * time.Millisecond)
-		}
-	}
-
-	return summarizeLatencies(latencies), nil
+type direction struct {
+	label       string
+	upload      bool
+	m           *meter
+	wg          sync.WaitGroup
+	measureDone chan struct{}
+	warmCh      chan time.Duration
+	firstFail   atomic.Pointer[string]
+	lastN       int64
+	lastAt      time.Time
 }
 
-func summarizeLatencies(latencies []float64) *data.LatencyResult {
-	sum := 0.0
-	min := math.MaxFloat64
-	max := 0.0
-	for _, l := range latencies {
-		sum += l
-		if l < min {
-			min = l
-		}
-		if l > max {
-			max = l
-		}
-	}
-	avg := sum / float64(len(latencies))
-
-	jitterSum := 0.0
-	for _, l := range latencies {
-		jitterSum += math.Abs(l - avg)
-	}
-	jitter := jitterSum / float64(len(latencies))
-
-	return &data.LatencyResult{
-		Avg:    avg,
-		Jitter: jitter,
-		Min:    min,
-		Max:    max,
-	}
+// measurementWindow elongates a finite window past 8s only when the hard budget fits
+// ~3 upload cycles of target duration plus setup hint h (capped at 1s for scheduling
+// only) while reserving 2*target+h for an expected long POST tail. It never shrinks
+// below 8s, avoiding short false "success" windows; hardCtx still caps the deadline.
+func measurementWindow(overhead, remaining time.Duration) time.Duration {
+	h := min(max(overhead, 0), time.Second)
+	target := uploadTarget(h)
+	return max(speedTestMeasure, min(3*(target+h), remaining-(2*target+h)))
 }
 
-type throughputWorker func(context.Context, *throughputRecorder, *http.Client, bool, *bandwidthLimiter)
-
-func runTest(name string, worker throughputWorker, client *http.Client, multiple bool, workers int, jsonOutput bool, continuous bool, limitMbps float64) data.Speed {
-	client = throughputClient(client)
-	limiter := newBandwidthLimiter(limitMbps)
-
-	start := time.Now()
-	measureWindow := speedTestMeasure
-	if continuous {
-		measureWindow = 0
+func (d *direction) launch(workerCtx context.Context, c *http.Client, opts RunOptions, workers int, gate <-chan struct{}, stopAt *time.Time) {
+	if d.upload {
+		d.warmCh = make(chan time.Duration, workers)
 	}
-	recorder := newThroughputRecorder(start, speedTestWarmup, measureWindow)
-	liveEstimator := newLiveSpeedEstimatorWithConfig(recorder, liveSpeedConfigForTest(name))
-
-	parentCtx := context.Background()
-	var stopSignals context.CancelFunc
-	if continuous {
-		parentCtx, stopSignals = signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
-		defer stopSignals()
-		if !jsonOutput {
-			cyan := color.New(color.FgCyan).SprintFunc()
-			fmt.Printf("%s %s running continuously (Ctrl + C to stop)\n", cyan("✓"), name)
-		}
-	}
-
-	var (
-		ctx    context.Context
-		cancel context.CancelFunc
-	)
-	if continuous {
-		ctx, cancel = context.WithCancel(parentCtx)
-	} else {
-		ctx, cancel = context.WithTimeout(parentCtx, speedTestHardTimeout)
-	}
-	defer cancel()
-
-	done := make(chan struct{})
-
-	var wg sync.WaitGroup
-	numWorkers := 1
-	if multiple {
-		numWorkers = workers
-	}
-
-	for i := 0; i < numWorkers; i++ {
-		wg.Add(1)
+	d.measureDone = make(chan struct{})
+	d.lastAt = time.Now()
+	for range workers {
+		d.wg.Add(1)
 		go func() {
-			defer wg.Done()
-			worker(ctx, recorder, client, continuous, limiter)
+			defer d.wg.Done()
+			var err error
+			if d.upload {
+				var plan uploadPlan
+				plan, err = warmUpload(workerCtx, c, d.m, opts.Continuous)
+				if err != nil {
+					plan.overhead = 0
+				}
+				d.warmCh <- plan.overhead
+				if err == nil {
+					select {
+					case <-gate:
+						err = uploadWorker(workerCtx, c, d.m, plan, *stopAt, opts.Continuous)
+					case <-workerCtx.Done():
+					}
+				}
+			} else {
+				err = downloadWorker(workerCtx, c, d.m, opts.Continuous)
+			}
+			if err != nil && workerCtx.Err() == nil {
+				d.m.failure(err)
+				s := err.Error()
+				d.firstFail.CompareAndSwap(nil, &s)
+			}
 		}()
 	}
-
-	if !continuous {
-		go cancelAfterMeasurement(ctx, recorder, cancel)
-	}
-
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	go output.ProgressReporter(name, done, jsonOutput, func() string {
-		return fmt.Sprintf("%.2f Mbps", liveEstimator.current(time.Now()))
-	})
-
-	<-done
-	summary := recorder.summarize(time.Now())
-
-	if !jsonOutput {
-		green := color.New(color.FgGreen).SprintFunc()
-		fmt.Printf("\r%s %s %.2f Mbps (Used: %.2f MB)    \n",
-			green("✓"),
-			name,
-			summary.mbps,
-			summary.dataMB,
-		)
-	}
-
-	return data.Speed{
-		Mbps:   summary.mbps,
-		DataMB: summary.dataMB,
-	}
+	go func() { d.wg.Wait(); close(d.measureDone) }()
 }
 
-func cancelAfterMeasurement(ctx context.Context, recorder *throughputRecorder, cancel context.CancelFunc) {
-	select {
-	case <-ctx.Done():
-		return
-	case <-recorder.firstByteCh:
+func (d *direction) failErr() error {
+	name := strings.ToLower(d.label)
+	if p := d.firstFail.Load(); p != nil {
+		return fmt.Errorf("all %s workers failed: %s", name, *p)
 	}
-
-	timer := time.NewTimer(recorder.warmup + recorder.measure)
-	defer timer.Stop()
-
-	select {
-	case <-ctx.Done():
-	case <-timer.C:
-		cancel()
-	}
+	return fmt.Errorf("all %s workers failed", name)
 }
 
-func runBidirectionalTest(download, upload throughputWorker, client *http.Client, multiple bool, workers int, jsonOutput, continuous bool, downloadLimitMbps, uploadLimitMbps float64) (data.Speed, data.Speed) {
-	client = throughputClient(client)
-	downloadLimiter := newBandwidthLimiter(downloadLimitMbps)
-	uploadLimiter := newBandwidthLimiter(uploadLimitMbps)
-
-	start := time.Now()
-	measureWindow := speedTestMeasure
-	if continuous {
-		measureWindow = 0
-	}
-	downloadRecorder := newThroughputRecorder(start, speedTestWarmup, measureWindow)
-	uploadRecorder := newThroughputRecorder(start, speedTestWarmup, measureWindow)
-	downloadEstimator := newLiveSpeedEstimatorWithConfig(downloadRecorder, defaultLiveSpeedEstimatorConfig)
-	uploadEstimator := newLiveSpeedEstimatorWithConfig(uploadRecorder, uploadLiveSpeedEstimatorConfig)
-
-	parentCtx := context.Background()
-	var parentCancel context.CancelFunc
-	if continuous {
-		parentCtx, parentCancel = signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
-		if !jsonOutput {
-			cyan := color.New(color.FgCyan).SprintFunc()
-			fmt.Printf("%s Bidirectional: running continuously (Ctrl + C to stop)\n", cyan("✓"))
-		}
+func (d *direction) stalled(now time.Time) bool {
+	var v int64
+	if d.upload {
+		v = d.m.confirmed.Load()
 	} else {
-		parentCtx, parentCancel = context.WithTimeout(parentCtx, speedTestHardTimeout)
+		v = d.m.total.Load()
 	}
-	defer parentCancel()
-
-	downloadCtx, downloadCancel := context.WithCancel(parentCtx)
-	uploadCtx, uploadCancel := context.WithCancel(parentCtx)
-	defer downloadCancel()
-	defer uploadCancel()
-
-	if !continuous {
-		go cancelAfterMeasurement(downloadCtx, downloadRecorder, downloadCancel)
-		go cancelAfterMeasurement(uploadCtx, uploadRecorder, uploadCancel)
+	if v != d.lastN {
+		d.lastN, d.lastAt = v, now
 	}
+	return now.Sub(d.lastAt) > continuousWatchdog
+}
 
-	numWorkers := 1
-	if multiple {
-		numWorkers = workers
+func runTransfers(ctx context.Context, base *http.Client, opts RunOptions, down, up bool) (dl, ul data.Speed, err error) {
+	if !down && !up {
+		return dl, ul, errors.New("no transfer direction requested")
 	}
-
-	startWorkers := make(chan struct{})
-	downloadDone := runThroughputWorkers(startWorkers, downloadCtx, downloadCancel, downloadRecorder, client, download, numWorkers, continuous, downloadLimiter)
-	uploadDone := runThroughputWorkers(startWorkers, uploadCtx, uploadCancel, uploadRecorder, client, upload, numWorkers, continuous, uploadLimiter)
-	close(startWorkers)
-
-	done := make(chan struct{})
-	go func() {
-		<-downloadDone
-		<-uploadDone
-		close(done)
+	if opts.Workers > MaxWorkers {
+		return dl, ul, fmt.Errorf("workers (%d) exceed maximum %d", opts.Workers, MaxWorkers)
+	}
+	parent := ctx
+	if parent == nil {
+		parent = opts.Context
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	if base == nil {
+		base = http.DefaultClient
+	}
+	workers := opts.Workers
+	if opts.SingleConnection || workers < 1 {
+		workers = 1
+	}
+	c := throughputClient(base)
+	defer func() {
+		switch t := c.Transport.(type) {
+		case *http.Transport:
+			t.CloseIdleConnections()
+		case *client.BrowserTransport:
+			if t != nil && t.Transport != nil {
+				t.Transport.CloseIdleConnections()
+			}
+		}
 	}()
+	var dm, um *direction
+	var dirs []*direction
+	if down {
+		dm = &direction{label: "Download", m: newMeter(workers, opts.DownloadLimitMbps)}
+		dm.m.upload = false
+		dirs = append(dirs, dm)
+	}
+	if up {
+		um = &direction{label: "Upload", upload: true, m: newMeter(workers, opts.UploadLimitMbps)}
+		um.m.upload = true
+		dirs = append(dirs, um)
+	}
 
-	progressDone := make(chan struct{})
+	hardCtx := parent
+	var hardC <-chan struct{}
+	if !opts.Continuous {
+		var hardCancel context.CancelFunc
+		hardCtx, hardCancel = context.WithTimeout(parent, speedTestHardTimeout)
+		defer hardCancel()
+		hardC = hardCtx.Done()
+	}
+	workerCtx, workerCancel := context.WithCancel(hardCtx)
+	defer workerCancel()
+
+	gate := make(chan struct{})
+	var stopTime time.Time
+	for _, d := range dirs {
+		d.launch(workerCtx, c, opts, workers, gate, &stopTime)
+	}
+
+	progressDone, uiExited := make(chan struct{}), make(chan struct{})
+	now := time.Now()
+	dlRate, ulRate := &liveRate{at: now}, &liveRate{at: now}
 	go func() {
-		defer close(progressDone)
-		output.BidirectionalProgressReporter(done, jsonOutput, func() (string, string) {
-			now := time.Now()
-			return fmt.Sprintf("%8.2f Mbps", downloadEstimator.current(now)),
-				fmt.Sprintf("%8.2f Mbps", uploadEstimator.current(now))
+		defer close(uiExited)
+		if down && up {
+			output.BidirectionalProgressReporter(progressDone, opts.JSONOutput, func() (string, string) {
+				t := time.Now()
+				return fmt.Sprintf("%.2f Mbps (provisional)", dlRate.next(dm.m, t)), fmt.Sprintf("%.2f Mbps (provisional)", ulRate.next(um.m, t))
+			})
+			return
+		}
+		name, d, r := "Download:", dm, dlRate
+		if !down {
+			name, d, r = "Upload:", um, ulRate
+		}
+		output.ProgressReporter(name, progressDone, opts.JSONOutput, func() string {
+			return fmt.Sprintf("%.2f Mbps (provisional)", r.next(d.m, time.Now()))
 		})
 	}()
 
-	<-done
-	<-progressDone
-	now := time.Now()
-	downloadSummary := downloadRecorder.summarize(now)
-	uploadSummary := uploadRecorder.summarize(now)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 
-	if !jsonOutput {
-		green := color.New(color.FgGreen).SprintFunc()
-		fmt.Printf("\r\033[K%s Download: %8.2f Mbps (Used: %.2f MB)\n",
-			green("✓"),
-			downloadSummary.mbps,
-			downloadSummary.dataMB,
-		)
-		fmt.Printf("%s Upload:   %8.2f Mbps (Used: %.2f MB)\n",
-			green("✓"),
-			uploadSummary.mbps,
-			uploadSummary.dataMB,
-		)
+	downReady, upReady := !down, !up
+	warmLeft := workers
+	var maxOverhead time.Duration
+	var firstCh <-chan struct{}
+	if down {
+		firstCh = dm.m.first
 	}
-
-	return data.Speed{
-		Mbps:   downloadSummary.mbps,
-		DataMB: downloadSummary.dataMB,
-	}, data.Speed{
-		Mbps:   uploadSummary.mbps,
-		DataMB: uploadSummary.dataMB,
+	var downDoneC, upDoneC <-chan struct{}
+	var upWarmC <-chan time.Duration
+	if down {
+		downDoneC = dm.measureDone
 	}
-}
+	if up {
+		upDoneC, upWarmC = um.measureDone, um.warmCh
+	}
+	var warmupC, stopC <-chan time.Time
+	var loadedCh chan *data.Stats
+	var loadedCancel context.CancelFunc
+	var runErr error
+	var interrupted, finished, started bool
 
-func runThroughputWorkers(start <-chan struct{}, ctx context.Context, cancel context.CancelFunc, recorder *throughputRecorder, client *http.Client, worker throughputWorker, workers int, continuous bool, limiter *bandwidthLimiter) <-chan struct{} {
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case <-ctx.Done():
-				return
-			case <-start:
+	for !finished && runErr == nil {
+		select {
+		case <-parent.Done():
+			finished = true
+		case <-hardC:
+			finished = true
+		case <-firstCh:
+			firstCh, warmupC = nil, time.After(speedTestWarmup)
+		case <-warmupC:
+			warmupC, downReady = nil, true
+		case h := <-upWarmC:
+			if h > maxOverhead {
+				maxOverhead = h
 			}
-			worker(ctx, recorder, client, continuous, limiter)
-		}()
-	}
-
-	go func() {
-		wg.Wait()
-		cancel()
-		close(done)
-	}()
-
-	return done
-}
-
-func liveSpeedConfigForTest(name string) liveSpeedEstimatorConfig {
-	if name == "Upload:" {
-		return uploadLiveSpeedEstimatorConfig
-	}
-	return defaultLiveSpeedEstimatorConfig
-}
-
-func downloadWorker(ctx context.Context, recorder *throughputRecorder, client *http.Client, continuous bool, limiter *bandwidthLimiter) {
-	// crypto/tls returns at most one record (16 KiB) per Read, so a larger
-	// buffer only costs memory.
-	buf := make([]byte, 32*1024)
-	for ctx.Err() == nil {
-		req, _ := http.NewRequestWithContext(ctx, "GET", "https://speed.cloudflare.com/__down?bytes=2147483648", nil)
-		resp, err := client.Do(req)
-		if err != nil {
-			if continuous && waitForRetry(ctx) {
-				continue
+			if warmLeft--; warmLeft == 0 {
+				upWarmC, upReady = nil, true
 			}
-			return
-		}
-
-		if resp.StatusCode >= http.StatusBadRequest {
-			resp.Body.Close()
-			if continuous && waitForRetry(ctx) {
-				continue
+		case <-downDoneC:
+			downDoneC = nil
+			runErr = dm.failErr()
+		case <-upDoneC:
+			upDoneC = nil
+			if opts.Continuous || !started || time.Now().Before(stopTime) {
+				runErr = um.failErr()
+			} else {
+				finished = true
 			}
-			return
-		}
-
-		shouldRestart := false
-		for {
-			n, err := resp.Body.Read(buf)
-			if n > 0 {
-				if waitErr := limiter.wait(ctx, n); waitErr != nil {
-					resp.Body.Close()
-					return
+		case <-stopC:
+			stopC = nil
+			if !up {
+				finished = true
+			}
+		case <-ticker.C:
+			t := time.Now()
+			if started {
+				for _, d := range dirs {
+					d.m.sample(t)
 				}
-				recorder.Add(n)
 			}
-			if err == nil {
-				continue
+			if opts.Continuous {
+				for _, d := range dirs {
+					if d.stalled(t) {
+						runErr = fmt.Errorf("%s stalled: no progress for %s", strings.ToLower(d.label), continuousWatchdog)
+						break
+					}
+				}
 			}
-
-			resp.Body.Close()
-			if ctx.Err() != nil {
-				return
-			}
-			if errors.Is(err, io.EOF) {
-				shouldRestart = true
-			} else if continuous {
-				shouldRestart = waitForRetry(ctx)
-			}
+		}
+		if finished || runErr != nil {
 			break
 		}
-
-		if !shouldRestart {
-			return
-		}
-	}
-}
-
-func uploadWorker(ctx context.Context, recorder *throughputRecorder, client *http.Client, continuous bool, limiter *bandwidthLimiter) {
-	for ctx.Err() == nil {
-		req, _ := http.NewRequestWithContext(ctx, "POST", "https://speed.cloudflare.com/__up", newUploadStream(ctx, recorder, uploadRequestBytes, limiter))
-		req.ContentLength = uploadRequestBytes
-		req.Header.Set("Content-Type", "application/octet-stream")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			if continuous && waitForRetry(ctx) {
-				continue
+		if !started && downReady && upReady {
+			start := time.Now()
+			for _, d := range dirs {
+				d.m.begin(start)
 			}
-			return
-		}
-
-		_, err = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-
-		if err != nil {
-			if ctx.Err() != nil {
-				return
+			sampleInterval := time.Second
+			if down {
+				sampleInterval = 250 * time.Millisecond
 			}
-			if continuous && waitForRetry(ctx) {
-				continue
+			ticker.Reset(sampleInterval)
+			if !opts.Continuous {
+				deadline, _ := hardCtx.Deadline()
+				stopTime = start.Add(measurementWindow(maxOverhead, deadline.Sub(start)))
+				stopC = time.After(time.Until(stopTime))
 			}
-			return
-		}
-
-		if resp.StatusCode >= http.StatusBadRequest {
-			if continuous && waitForRetry(ctx) {
-				continue
+			close(gate)
+			started = true
+			if opts.Mode.runsLatency() && !opts.SingleConnection {
+				loadedCtx, cancel := context.WithCancel(parent)
+				loadedCancel = cancel
+				loadedCh = make(chan *data.Stats, 1)
+				go func() { loadedCh <- measureLoaded(loadedCtx, base) }()
 			}
-			return
-		}
-	}
-}
-
-type uploadStream struct {
-	ctx       context.Context
-	recorder  *throughputRecorder
-	payload   []byte
-	offset    int
-	remaining int64
-	limiter   *bandwidthLimiter
-}
-
-// uploadPayload is generated once and shared read-only by every upload stream;
-// regenerating it per request burned CPU and churned the heap.
-var uploadPayload = sync.OnceValue(func() []byte {
-	payload := make([]byte, 1<<20)
-	_, _ = cryptorand.Read(payload)
-	return payload
-})
-
-func newUploadStream(ctx context.Context, recorder *throughputRecorder, size int64, limiter *bandwidthLimiter) io.Reader {
-	return &uploadStream{
-		ctx:       ctx,
-		recorder:  recorder,
-		payload:   uploadPayload(),
-		remaining: size,
-		limiter:   limiter,
-	}
-}
-
-func (s *uploadStream) Read(p []byte) (int, error) {
-	if err := s.ctx.Err(); err != nil {
-		return 0, err
-	}
-	if s.remaining <= 0 {
-		return 0, io.EOF
-	}
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if int64(len(p)) > s.remaining {
-		p = p[:int(s.remaining)]
-	}
-
-	written := 0
-	for written < len(p) {
-		copied := copy(p[written:], s.payload[s.offset:])
-		written += copied
-		s.offset += copied
-		if s.offset == len(s.payload) {
-			s.offset = 0
 		}
 	}
 
-	if err := s.limiter.wait(s.ctx, written); err != nil {
-		return 0, err
+	if perr := parent.Err(); perr != nil {
+		if opts.Continuous && started && errors.Is(perr, context.Canceled) {
+			interrupted, runErr = true, nil
+		} else {
+			interrupted = false
+			runErr = fmt.Errorf("interrupted: %w", context.Cause(parent))
+		}
+	} else if hardCtx.Err() != nil {
+		interrupted = false
+		runErr = fmt.Errorf("test stopped: %w", context.Cause(hardCtx))
 	}
-	s.recorder.Add(written)
-	s.remaining -= int64(written)
-	return written, nil
+
+	end := time.Now()
+	var resErr error
+	if runErr == nil && started {
+		if down {
+			if dl, resErr = dm.m.result(end, interrupted); resErr != nil {
+				resErr = fmt.Errorf("download: %w", resErr)
+			}
+		}
+		if up && resErr == nil {
+			if ul, resErr = um.m.result(end, interrupted); resErr != nil {
+				resErr = fmt.Errorf("upload: %w", resErr)
+			}
+		}
+	}
+	workerCancel()
+	if loadedCancel != nil {
+		loadedCancel()
+	}
+	close(progressDone)
+	<-uiExited
+	for _, d := range dirs {
+		<-d.measureDone
+	}
+	var loaded *data.Stats
+	if loadedCancel != nil {
+		loaded = <-loadedCh
+	}
+	if runErr != nil || !started {
+		if runErr == nil {
+			runErr = errors.New("stopped before measurement began")
+		}
+		return data.Speed{}, data.Speed{}, runErr
+	}
+	if resErr != nil {
+		return data.Speed{}, data.Speed{}, resErr
+	}
+	if down {
+		dl.LoadedLatency = loaded
+	}
+	if up {
+		ul.LoadedLatency = loaded
+	}
+	if !opts.JSONOutput {
+		if down {
+			if err := printSpeedLine("Download", dl); err != nil {
+				return data.Speed{}, data.Speed{}, err
+			}
+		}
+		if up {
+			if err := printSpeedLine("Upload", ul); err != nil {
+				return data.Speed{}, data.Speed{}, err
+			}
+		}
+	}
+	return dl, ul, nil
 }

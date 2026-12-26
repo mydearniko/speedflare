@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const ipv6ProbeCountPerRange = 16
+const ipv6ProbeCountPerRange = 2
 
 // Randomly sampling Cloudflare's published /29 and /32 allocations almost
 // never finds an active IPv6 address. These narrower /48s are CDN ingress
@@ -152,10 +152,19 @@ var ipv6ProbeHostSuffixes = []string{
 	"::1",
 }
 
-func ipv6ProbeTargets() ([]string, error) {
+func ipv6ProbeTargets(opts ProbeOptions) ([]string, error) {
 	seeds := append([]string(nil), ipv6ProbeSeedIPs...)
-	seeds = append(seeds, resolveSpeedIPv6Targets()...)
+	if useLocalIPv6Seeds(opts) {
+		seeds = append(seeds, resolveSpeedIPv6Targets()...)
+	}
 	return generateIPv6ProbeTargets(ipv6ProbeRanges, seeds, ipv6ProbeCountPerRange)
+}
+
+// useLocalIPv6Seeds reports whether local AAAA seed DNS lookups are allowed.
+// Local DNS bypasses proxies and bound interfaces/source addresses, leaking
+// queries and yielding addresses that the chosen egress path may not reach.
+func useLocalIPv6Seeds(opts ProbeOptions) bool {
+	return opts.ProxyURL == nil && opts.InterfaceOrIP == ""
 }
 
 func resolveSpeedIPv6Targets() []string {

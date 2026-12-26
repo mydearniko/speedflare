@@ -1,13 +1,11 @@
 package location
 
 import (
-	"bufio"
-	"bytes"
 	"cmp"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -20,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/mydearniko/speedflare/internal/client"
@@ -43,57 +40,144 @@ var probe198Ranges = []string{
 }
 
 const (
-	defaultProbeCountPerRange = 255
-	probe198CountPerRange     = 765
-	probeWorkerLimit          = 256
-	proxyProbeWorkerLimit     = 128
-	earthRadiusKm             = 6371.0
+	defaultProbeCountPerRange   = 2
+	probe198CountPerRange       = 6
+	maxIPv6ProbeTargetsPerRange = 2
+	probeWorkerLimit            = 16
+	maxTraceBytes               = 4096
+	maxLocationsBytes           = 2 << 20
+	probeTimeout                = 2500 * time.Millisecond
+	probeTLSHandshakeTimeout    = 1500 * time.Millisecond
+	earthRadiusKm               = 6371.0
 )
 
-var probeRanges = append([]string(nil), defaultProbeRanges...)
-var probeCountPerRange = defaultProbeCountPerRange
-
-func SetProbeRanges198Only(only198 bool) {
-	if only198 {
-		probeRanges = append([]string(nil), probe198Ranges...)
-		probeCountPerRange = probe198CountPerRange
-		return
+// probeRangesFor returns the immutable range selection for one probe run.
+func probeRangesFor(opts ProbeOptions) ([]string, int) {
+	if opts.Only198 {
+		return slices.Clone(probe198Ranges), probe198CountPerRange
 	}
-
-	probeRanges = append([]string(nil), defaultProbeRanges...)
-	probeCountPerRange = defaultProbeCountPerRange
+	return slices.Clone(defaultProbeRanges), defaultProbeCountPerRange
 }
 
-func GetServerTrace(client *http.Client) (map[string]string, error) {
-	resp, err := client.Get("https://speed.cloudflare.com/cdn-cgi/trace")
+func isValidColo(colo string) bool {
+	if len(colo) != 3 {
+		return false
+	}
+	for i := range 3 {
+		if colo[i] < 'A' || colo[i] > 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func getWithoutRedirects(ctx context.Context, httpClient *http.Client, rawURL string) (*http.Response, error) {
+	if httpClient == nil {
+		return nil, errors.New("nil HTTP client")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	// Copy instead of mutating the caller's client, which may be shared.
+	c := *httpClient
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func readCapped(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("response exceeds %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
+func GetServerTrace(httpClient *http.Client) (map[string]string, error) {
+	return GetServerTraceContext(context.Background(), httpClient)
+}
+
+func GetServerTraceContext(ctx context.Context, httpClient *http.Client) (map[string]string, error) {
+	resp, err := getWithoutRedirects(ctx, httpClient, "https://speed.cloudflare.com/cdn-cgi/trace")
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	scanner := bufio.NewScanner(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("trace request returned status %d", resp.StatusCode)
+	}
+
+	body, err := readCapped(resp.Body, maxTraceBytes)
+	if err != nil {
+		return nil, fmt.Errorf("reading trace response: %w", err)
+	}
+
 	info := make(map[string]string)
-	for scanner.Scan() {
-		if k, v, ok := strings.Cut(scanner.Text(), "="); ok {
-			info[k] = v
+	for _, line := range strings.Split(string(body), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			info[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("reading trace response: %w", err)
+
+	ipText := info["ip"]
+	addr, err := netip.ParseAddr(ipText)
+	if err != nil || addr.IsUnspecified() {
+		return nil, fmt.Errorf("trace response has invalid ip %q", ipText)
+	}
+	if !isValidColo(info["colo"]) {
+		return nil, fmt.Errorf("trace response has invalid colo %q", info["colo"])
 	}
 	return info, nil
 }
 
-func FetchLocations(client *http.Client) ([]data.Location, error) {
-	resp, err := client.Get("https://speed.cloudflare.com/locations")
+func FetchLocations(httpClient *http.Client) ([]data.Location, error) {
+	return FetchLocationsContext(context.Background(), httpClient)
+}
+
+func FetchLocationsContext(ctx context.Context, httpClient *http.Client) ([]data.Location, error) {
+	resp, err := getWithoutRedirects(ctx, httpClient, "https://speed.cloudflare.com/locations")
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("locations request returned status %d", resp.StatusCode)
+	}
+
+	body, err := readCapped(resp.Body, maxLocationsBytes)
+	if err != nil {
+		return nil, fmt.Errorf("reading locations response: %w", err)
+	}
+
 	var locations []data.Location
-	if err := json.NewDecoder(resp.Body).Decode(&locations); err != nil {
-		return nil, err
+	if err := json.Unmarshal(body, &locations); err != nil {
+		return nil, fmt.Errorf("decoding locations response: %w", err)
+	}
+	if len(locations) == 0 {
+		return nil, errors.New("locations response is empty")
+	}
+	for _, loc := range locations {
+		if !isValidColo(loc.IATA) {
+			return nil, fmt.Errorf("locations response has invalid IATA %q", loc.IATA)
+		}
+		if loc.Lat < -90 || loc.Lat > 90 || loc.Lon < -180 || loc.Lon > 180 {
+			return nil, fmt.Errorf("location %s has out-of-range coordinates", loc.IATA)
+		}
 	}
 
 	slices.SortFunc(locations, func(a, b data.Location) int {
@@ -103,24 +187,37 @@ func FetchLocations(client *http.Client) ([]data.Location, error) {
 	return locations, nil
 }
 
-func FindServerInfo(iata string, locs []data.Location) (data.Server, error) {
+func findLocation(iata string, locs []data.Location) (data.Location, bool) {
 	for _, loc := range locs {
 		if loc.IATA == iata {
-			return data.Server{
-				IATA:    loc.IATA,
-				City:    loc.City,
-				Country: loc.CCA2,
-				Lat:     loc.Lat,
-				Lon:     loc.Lon,
-			}, nil
+			return loc, true
 		}
 	}
-	return data.Server{}, fmt.Errorf("server location not found")
+	return data.Location{}, false
+}
+
+func FindServerInfo(iata string, locs []data.Location) (data.Server, error) {
+	if loc, ok := findLocation(iata, locs); ok {
+		return data.Server{
+			IATA:    loc.IATA,
+			City:    loc.City,
+			Country: loc.CCA2,
+			Lat:     loc.Lat,
+			Lon:     loc.Lon,
+		}, nil
+	}
+	// A valid PoP reported by Cloudflare may be absent from the locations list;
+	// fall back to its IATA without inventing a city so tests can still run.
+	if isValidColo(iata) {
+		return data.Server{IATA: iata}, nil
+	}
+	return data.Server{}, fmt.Errorf("server location not found for %q", iata)
 }
 
 type serverCandidate struct {
 	server       data.Server
 	sortDistance float64
+	hasLocation  bool
 }
 
 // ProbeColos determines the closest servers.
@@ -131,31 +228,97 @@ type ProbeOptions struct {
 	InterfaceOrIP string
 	IPv6          bool
 	ProxyURL      *url.URL
+	Insecure      bool
+	Only198       bool
 }
 
 func ProbeColos(userLat, userLon float64, userColo string, userCountryCode string, allLocs []data.Location, opts ProbeOptions) ([]data.Server, error) {
 	var ips []string
 	if opts.IPv6 {
 		var err error
-		ips, err = ipv6ProbeTargets()
+		ips, err = ipv6ProbeTargets(opts)
 		if err != nil {
 			return nil, err
 		}
+		ips = downsampleIPv6Targets(ips)
 	} else {
-		for _, cidr := range probeRanges {
-			generated, err := generateRandomIPs(cidr, probeCountPerRange)
-			if err == nil {
-				ips = append(ips, generated...)
+		ips = probeIPv4Targets(opts)
+	}
+
+	uniqueColos := probeColoTargets(ips, opts, probeWorkerLimit, probeSingleIP)
+	return buildServerChoices(uniqueColos, userLat, userLon, userColo, userCountryCode, allLocs), nil
+}
+
+func probeIPv4Targets(opts ProbeOptions) []string {
+	ranges, countPerRange := probeRangesFor(opts)
+	seen := make(map[string]struct{})
+	var ips []string
+	for _, cidr := range ranges {
+		generated, err := generateRandomIPs(cidr, countPerRange)
+		if err != nil {
+			continue
+		}
+		for _, ip := range generated {
+			if _, exists := seen[ip]; exists {
+				continue
 			}
+			seen[ip] = struct{}{}
+			ips = append(ips, ip)
+		}
+	}
+	return ips
+}
+
+// downsampleIPv6Targets bounds probing to at most maxIPv6ProbeTargetsPerRange targets
+// per range while keeping seeds and uniform coverage across all ranges.
+func downsampleIPv6Targets(targets []string) []string {
+	prefixes := make([]netip.Prefix, 0, len(ipv6ProbeRanges))
+	for _, cidr := range ipv6ProbeRanges {
+		if p, err := netip.ParsePrefix(cidr); err == nil {
+			prefixes = append(prefixes, p)
 		}
 	}
 
-	concurrency := probeWorkerLimit
-	if opts.ProxyURL != nil {
-		concurrency = proxyProbeWorkerLimit
+	buckets := make([][]string, len(prefixes))
+	var extra []string
+	seen := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		addr, err := netip.ParseAddr(target)
+		if err != nil || addr.Is4() {
+			continue
+		}
+		s := addr.String()
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		idx := -1
+		for i, p := range prefixes {
+			if p.Contains(addr) {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			buckets[idx] = append(buckets[idx], s)
+		} else {
+			extra = append(extra, s)
+		}
 	}
-	uniqueColos := probeColoTargets(ips, opts, concurrency, probeSingleIP)
-	return buildServerChoices(uniqueColos, userLat, userLon, userColo, userCountryCode, allLocs), nil
+
+	out := make([]string, 0, (len(prefixes)+1)*maxIPv6ProbeTargetsPerRange)
+	for _, b := range buckets {
+		if len(b) == 0 {
+			continue
+		}
+		// Index 0 preserves any seed in this range; the midpoint samples the rest.
+		out = append(out, b[0])
+		if len(b) > 1 {
+			out = append(out, b[len(b)/2])
+		}
+	}
+	out = append(out, extra[:min(len(extra), maxIPv6ProbeTargetsPerRange)]...)
+	return out
 }
 
 type coloProbeFunc func(string, ProbeOptions) (string, error)
@@ -163,6 +326,9 @@ type coloProbeFunc func(string, ProbeOptions) (string, error)
 func probeColoTargets(ips []string, opts ProbeOptions, concurrency int, probe coloProbeFunc) map[string]string {
 	if concurrency < 1 {
 		concurrency = 1
+	}
+	if concurrency > probeWorkerLimit {
+		concurrency = probeWorkerLimit
 	}
 	if concurrency > len(ips) {
 		concurrency = len(ips)
@@ -207,37 +373,43 @@ func buildServerChoices(uniqueColos map[string]string, userLat, userLon float64,
 	sortLat, sortLon, hasSortReference := displayLat, displayLon, hasDisplayReference
 
 	if !hasSortReference {
-		if primaryInfo, err := FindServerInfo(userColo, allLocs); err == nil {
-			sortLat = primaryInfo.Lat
-			sortLon = primaryInfo.Lon
+		if loc, ok := findLocation(userColo, allLocs); ok {
+			sortLat = loc.Lat
+			sortLon = loc.Lon
 			hasSortReference = true
 		}
 	}
 
-	candidates := make([]serverCandidate, 0, len(uniqueColos))
+	choiceCandidates := make([]serverCandidate, 0, len(uniqueColos))
 	for colo, ip := range uniqueColos {
-		info, err := FindServerInfo(colo, allLocs)
-		if err != nil {
+		loc, known := findLocation(colo, allLocs)
+		if !known && !isValidColo(colo) {
 			continue
 		}
 
-		info.IP = ip
-		if hasDisplayReference {
-			info.Distance = haversine(displayLat, displayLon, info.Lat, info.Lon)
-			info.HasDistance = true
+		info := data.Server{IATA: colo, IP: ip}
+		if known {
+			info.City = loc.City
+			info.Country = loc.CCA2
+			info.Lat = loc.Lat
+			info.Lon = loc.Lon
+			if hasDisplayReference {
+				info.Distance = haversine(displayLat, displayLon, info.Lat, info.Lon)
+				info.HasDistance = true
+			}
 		}
 
-		candidate := serverCandidate{server: info}
-		if hasSortReference {
-			candidate.sortDistance = haversine(sortLat, sortLon, info.Lat, info.Lon)
+		candidate := serverCandidate{server: info, hasLocation: known}
+		if known && hasSortReference {
+			candidate.sortDistance = haversine(sortLat, sortLon, loc.Lat, loc.Lon)
 		}
-		candidates = append(candidates, candidate)
+		choiceCandidates = append(choiceCandidates, candidate)
 	}
 
-	slices.SortFunc(candidates, func(a, b serverCandidate) int {
+	slices.SortFunc(choiceCandidates, func(a, b serverCandidate) int {
 		// Priority 1: Same country as user
-		s1InCountry := a.server.Country == userCountryCode
-		s2InCountry := b.server.Country == userCountryCode
+		s1InCountry := userCountryCode != "" && a.server.Country == userCountryCode
+		s2InCountry := userCountryCode != "" && b.server.Country == userCountryCode
 
 		if s1InCountry && !s2InCountry {
 			return -1
@@ -246,19 +418,27 @@ func buildServerChoices(uniqueColos map[string]string, userLat, userLon float64,
 			return 1
 		}
 
-		// Priority 2: Distance (if available)
-		if hasSortReference {
-			if math.Abs(a.sortDistance-b.sortDistance) > 1.0 { // tolerance
-				return cmp.Compare(a.sortDistance, b.sortDistance)
+		// Priority 2: Known locations before IATA-only fallback colos
+		if a.hasLocation != b.hasLocation {
+			if a.hasLocation {
+				return -1
+			}
+			return 1
+		}
+
+		// Priority 3: Exact distance (if available); no tolerance, which breaks transitivity.
+		if hasSortReference && a.hasLocation {
+			if c := cmp.Compare(a.sortDistance, b.sortDistance); c != 0 {
+				return c
 			}
 		}
 
-		// Priority 3: Alphabetical IATA
+		// Priority 4: Alphabetical IATA
 		return strings.Compare(a.server.IATA, b.server.IATA)
 	})
 
-	servers := make([]data.Server, 0, len(candidates))
-	for _, candidate := range candidates {
+	servers := make([]data.Server, 0, len(choiceCandidates))
+	for _, candidate := range choiceCandidates {
 		servers = append(servers, candidate.server)
 	}
 
@@ -268,6 +448,9 @@ func buildServerChoices(uniqueColos map[string]string, userLat, userLon float64,
 func resolveDisplayReference(userLat, userLon float64, userCountryCode string, allLocs []data.Location) (float64, float64, bool) {
 	if userLat != 0 || userLon != 0 {
 		return userLat, userLon, true
+	}
+	if userCountryCode == "" {
+		return 0, 0, false
 	}
 
 	var latSum, lonSum float64
@@ -292,80 +475,48 @@ func probeSingleIP(ip string, opts ProbeOptions) (string, error) {
 		return "", fmt.Errorf("invalid probe IP %q", ip)
 	}
 
-	dialer, err := newProbeDialer(targetIP, opts.InterfaceOrIP, opts.ProxyURL == nil)
+	proxyAddress := ""
+	if opts.ProxyURL != nil {
+		proxyAddress = opts.ProxyURL.String()
+	}
+
+	ipv4Only := targetIP.To4() != nil
+	ipv6Only := !ipv4Only
+	if opts.ProxyURL != nil {
+		// Flags select the Cloudflare target family; the local hop to a proxy
+		// may legitimately use the other address family.
+		ipv4Only, ipv6Only = false, false
+	}
+
+	httpClient, err := client.NewHTTPClient(ipv4Only, ipv6Only, opts.InterfaceOrIP, opts.Insecure, ip, proxyAddress)
 	if err != nil {
 		return "", err
 	}
+	defer httpClient.CloseIdleConnections()
 
-	dialNetwork := "tcp4"
-	if targetIP.To4() == nil {
-		dialNetwork = "tcp6"
-	}
-
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if opts.ProxyURL != nil {
-				return dialer.DialContext(ctx, network, addr)
-			}
-			return dialer.DialContext(ctx, dialNetwork, net.JoinHostPort(ip, "443"))
-		},
-		TLSHandshakeTimeout: 1500 * time.Millisecond,
-		DisableKeepAlives:   true,
-		// Each probe is a single tiny GET over a throwaway connection, so skip
-		// HTTP/2 framing state and the post-quantum key share: plain X25519
-		// keeps hundreds of concurrent handshakes cheap in CPU and memory.
-		TLSClientConfig: &tls.Config{
-			ServerName:         "speed.cloudflare.com",
-			InsecureSkipVerify: true,
-			CurvePreferences:   []tls.CurveID{tls.X25519},
-			NextProtos:         []string{"http/1.1"},
-		},
-		ForceAttemptHTTP2:  false,
-		DisableCompression: true,
-		WriteBufferSize:    1024,
-		ReadBufferSize:     2048,
-	}
-	if opts.ProxyURL != nil {
-		tr.Proxy = http.ProxyURL(opts.ProxyURL)
-		if strings.EqualFold(opts.ProxyURL.Scheme, "https") {
-			baseDialContext := tr.DialContext
-			tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				conn, err := baseDialContext(ctx, network, addr)
-				if err != nil {
-					return nil, err
-				}
-				host, _, err := net.SplitHostPort(addr)
-				if err != nil {
-					conn.Close()
-					return nil, err
-				}
-				proxyTLSConfig := tr.TLSClientConfig.Clone()
-				proxyTLSConfig.ServerName = host
-				// The Cloudflare-specific handshake tuning does not apply to
-				// arbitrary proxies; keep Go's defaults for that hop.
-				proxyTLSConfig.CurvePreferences = nil
-				proxyTLSConfig.NextProtos = nil
-				tlsConn := tls.Client(conn, proxyTLSConfig)
-				if err := tlsConn.HandshakeContext(ctx); err != nil {
-					conn.Close()
-					return nil, err
-				}
-				return tlsConn, nil
-			}
+	if bt, ok := httpClient.Transport.(*client.BrowserTransport); ok && bt.Transport != nil {
+		tr := bt.Transport
+		if opts.ProxyURL == nil {
+			// Direct probes must not be diverted by an environment proxy, nor
+			// bypass an explicit proxy due to NO_PROXY (handled above).
+			tr.Proxy = nil
+			bt.RewriteOrigin = false
+		}
+		tr.TLSHandshakeTimeout = probeTLSHandshakeTimeout
+		tr.DisableKeepAlives = true
+		// Each probe is one tiny GET over a throwaway connection: skip HTTP/2
+		// framing state and extra ALPN negotiation.
+		tr.ForceAttemptHTTP2 = false
+		if tr.TLSClientConfig != nil {
+			tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
 		}
 	}
-
-	httpClient := &http.Client{
-		Transport: tr,
-		Timeout:   2500 * time.Millisecond,
+	httpClient.Timeout = probeTimeout
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 
-	probeURL := (&url.URL{
-		Scheme: "https",
-		Host:   net.JoinHostPort(ip, "443"),
-		Path:   "/cdn-cgi/trace",
-	}).String()
-	req, err := http.NewRequest(http.MethodGet, probeURL, nil)
+	req, err := http.NewRequest(http.MethodGet, "https://speed.cloudflare.com/cdn-cgi/trace", nil)
 	if err != nil {
 		return "", err
 	}
@@ -380,35 +531,21 @@ func probeSingleIP(ip string, opts ProbeOptions) (string, error) {
 		return "", fmt.Errorf("probe returned status %d", resp.StatusCode)
 	}
 
-	scanner := bufio.NewScanner(io.LimitReader(resp.Body, 1024))
-	for scanner.Scan() {
-		b := scanner.Bytes()
-		if bytes.HasPrefix(b, []byte("colo=")) {
-			return string(bytes.TrimPrefix(b, []byte("colo="))), nil
-		}
-	}
-	if err := scanner.Err(); err != nil {
+	body, err := readCapped(resp.Body, maxTraceBytes)
+	if err != nil {
 		return "", fmt.Errorf("reading probe response: %w", err)
 	}
-	return "", fmt.Errorf("no colo found")
-}
-
-func newProbeDialer(targetIP net.IP, interfaceOrIP string, enforceTargetFamily bool) (*net.Dialer, error) {
-	// Increased timeout slightly to avoid skipping good servers on jittery lines.
-	dialer := &net.Dialer{Timeout: 1500 * time.Millisecond}
-
-	if sourceIP := net.ParseIP(interfaceOrIP); sourceIP != nil {
-		if enforceTargetFamily && (sourceIP.To4() == nil) != (targetIP.To4() == nil) {
-			return nil, fmt.Errorf("source IP %s and probe IP %s use different address families", sourceIP, targetIP)
-		}
-		dialer.LocalAddr = &net.TCPAddr{IP: sourceIP}
-	} else if interfaceOrIP != "" {
-		dialer.Control = func(network, address string, c syscall.RawConn) error {
-			return client.BindSocketToDevice(network, address, interfaceOrIP, c)
+	for _, line := range strings.Split(string(body), "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, "colo="); ok {
+			colo := strings.TrimSpace(v)
+			if isValidColo(colo) {
+				return colo, nil
+			}
+			return "", fmt.Errorf("probe returned invalid colo %q", colo)
 		}
 	}
-
-	return dialer, nil
+	return "", fmt.Errorf("no colo found")
 }
 
 func haversine(lat1, lon1, lat2, lon2 float64) float64 {
@@ -423,6 +560,7 @@ func haversine(lat1, lon1, lat2, lon2 float64) float64 {
 	sinDLon2 := math.Sin(dLon / 2)
 
 	a := sinDLat2*sinDLat2 + sinDLon2*sinDLon2*math.Cos(lat1)*math.Cos(lat2)
+	a = min(max(a, 0), 1)
 	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
 
 	return earthRadiusKm * c
@@ -433,19 +571,35 @@ func generateRandomIPs(cidr string, count int) ([]string, error) {
 		return nil, err
 	}
 
-	mask, _ := ipnet.Mask.Size()
-	size := 32 - mask
-	totalHosts := 1 << size
-	if totalHosts <= 0 {
-		totalHosts = 1
+	ipv4 := ipnet.IP.To4()
+	if ipv4 == nil {
+		return nil, fmt.Errorf("probe range %q is not IPv4", cidr)
+	}
+	if count <= 0 {
+		return nil, nil
 	}
 
-	ips := make([]string, 0, count)
-	startIP := binary.BigEndian.Uint32(ipnet.IP)
+	mask, _ := ipnet.Mask.Size()
+	size := 32 - mask
+	totalHosts := uint64(1) << uint(size)
+	if uint64(count) > totalHosts {
+		count = int(totalHosts)
+	}
 
-	for range count {
-		offset := rand.IntN(totalHosts)
-		ipInt := startIP + uint32(offset)
+	// CIDR host counts are powers of two, so masking avoids modulo bias and
+	// sampling without replacement avoids probing the same IP twice.
+	offsetMask := uint32(totalHosts - 1)
+	seen := make(map[uint32]struct{}, count)
+	ips := make([]string, 0, count)
+	startIP := binary.BigEndian.Uint32(ipv4)
+
+	for len(ips) < count {
+		offset := rand.Uint32() & offsetMask
+		if _, exists := seen[offset]; exists {
+			continue
+		}
+		seen[offset] = struct{}{}
+		ipInt := startIP + offset
 
 		ips = append(ips, netip.AddrFrom4([4]byte{
 			byte(ipInt >> 24),

@@ -1,6 +1,7 @@
 package location
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +11,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestIPv6ProbeRangesAreNarrowAndNumerous(t *testing.T) {
@@ -179,69 +182,108 @@ func TestProbeColoTargetsKeepsOneWorkingIPPerColo(t *testing.T) {
 	}
 }
 
-func TestNewProbeDialerSupportsIPv6SourceAddress(t *testing.T) {
-	dialer, err := newProbeDialer(net.ParseIP("2606:4700:7::da"), "2001:db8::10", true)
-	if err != nil {
-		t.Fatalf("newProbeDialer returned error: %v", err)
-	}
-	local, ok := dialer.LocalAddr.(*net.TCPAddr)
-	if !ok || local.IP.String() != "2001:db8::10" {
-		t.Fatalf("unexpected local address: %#v", dialer.LocalAddr)
-	}
-}
-
-func TestNewProbeDialerRejectsSourceFamilyMismatch(t *testing.T) {
-	_, err := newProbeDialer(net.ParseIP("2606:4700:7::da"), "192.0.2.10", true)
-	if err == nil {
-		t.Fatal("expected source-family mismatch, got nil")
-	}
-	if !strings.Contains(err.Error(), "different address families") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
-func TestProbeSingleIPv6ThroughConnectProxy(t *testing.T) {
-	for _, tt := range []struct {
-		name     string
-		tlsProxy bool
+func TestUseLocalIPv6SeedsAvoidsDNSLeak(t *testing.T) {
+	proxyURL := &url.URL{Scheme: "http", Host: "127.0.0.1:8080"}
+	cases := []struct {
+		name string
+		opts ProbeOptions
+		want bool
 	}{
-		{name: "HTTP"},
-		{name: "HTTPS", tlsProxy: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			testProbeSingleIPv6ThroughConnectProxy(t, tt.tlsProxy)
+		{name: "unproxied and unbound", opts: ProbeOptions{}, want: true},
+		{name: "proxy set", opts: ProbeOptions{ProxyURL: proxyURL}, want: false},
+		{name: "source IP set", opts: ProbeOptions{InterfaceOrIP: "2001:db8::10"}, want: false},
+		{name: "IPv4 source IP set", opts: ProbeOptions{InterfaceOrIP: "192.0.2.10"}, want: false},
+		{name: "interface set", opts: ProbeOptions{InterfaceOrIP: "eth-test"}, want: false},
+		{name: "proxy and interface set", opts: ProbeOptions{ProxyURL: proxyURL, InterfaceOrIP: "eth-test"}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := useLocalIPv6Seeds(tc.opts); got != tc.want {
+				t.Fatalf("useLocalIPv6Seeds() = %v, want %v", got, tc.want)
+			}
 		})
 	}
+
+	// Exercise target generation on the proxy/source-bound path (no local DNS).
+	for _, opts := range []ProbeOptions{
+		{ProxyURL: proxyURL},
+		{InterfaceOrIP: "eth-test"},
+	} {
+		targets, err := ipv6ProbeTargets(opts)
+		if err != nil {
+			t.Fatalf("ipv6ProbeTargets returned error: %v", err)
+		}
+		maxTargets := len(ipv6ProbeRanges)*ipv6ProbeCountPerRange + len(ipv6ProbeSeedIPs)
+		if len(targets) == 0 || len(targets) > maxTargets {
+			t.Fatalf("unexpected IPv6 target count: got %d (max %d)", len(targets), maxTargets)
+		}
+		set := sliceToSet(targets)
+		if len(set) != len(targets) {
+			t.Fatalf("duplicate IPv6 targets generated: %d unique of %d", len(set), len(targets))
+		}
+		for _, seed := range ipv6ProbeSeedIPs {
+			if _, ok := set[seed]; !ok {
+				t.Fatalf("missing static IPv6 seed %s", seed)
+			}
+		}
+		for _, target := range targets {
+			ip := net.ParseIP(target)
+			if ip == nil || ip.To4() != nil {
+				t.Fatalf("non-IPv6 probe target %q", target)
+			}
+		}
+	}
 }
 
-func testProbeSingleIPv6ThroughConnectProxy(t *testing.T, tlsProxy bool) {
-	t.Helper()
-	requestErr := make(chan error, 3)
-	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got, want := r.Host, "speed.cloudflare.com"; got != want {
-			requestErr <- fmt.Errorf("HTTP host mismatch: got %q want %q", got, want)
-		}
-		if r.TLS == nil || r.TLS.ServerName != "speed.cloudflare.com" {
-			requestErr <- fmt.Errorf("TLS server name mismatch: got %#v", r.TLS)
-		}
-		fmt.Fprintln(w, "colo=FRA")
-	}))
-	t.Cleanup(origin.Close)
+func TestProbeSingleIPSourceFamilyValidation(t *testing.T) {
+	// Mismatched direct source/target families must be rejected before any dial.
+	if _, err := probeSingleIP("2606:4700:7::da", ProbeOptions{InterfaceOrIP: "192.0.2.10"}); err == nil {
+		t.Fatal("expected error for IPv4 source with IPv6 direct target")
+	}
+	if _, err := probeSingleIP("162.159.128.1", ProbeOptions{InterfaceOrIP: "2001:db8::10"}); err == nil {
+		t.Fatal("expected error for IPv6 source with IPv4 direct target")
+	}
+	if _, err := probeSingleIP("not-an-ip", ProbeOptions{}); err == nil {
+		t.Fatal("expected error for invalid probe IP")
+	}
+}
 
-	connectTarget := make(chan string, 1)
+type localConnectProxy struct {
+	proxyURL     *url.URL
+	requests     atomic.Int32
+	connectAddrs chan string
+	proxyAuths   chan string
+	proxySNIs    chan string
+}
+
+func startLocalConnectProxy(t *testing.T, tlsProxy bool, upstreamAddr string) *localConnectProxy {
+	t.Helper()
+
+	h := &localConnectProxy{
+		connectAddrs: make(chan string, 32),
+		proxyAuths:   make(chan string, 32),
+		proxySNIs:    make(chan string, 32),
+	}
+
 	proxyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if tlsProxy && (r.TLS == nil || r.TLS.ServerName != "localhost") {
-			requestErr <- fmt.Errorf("proxy TLS server name mismatch: got %#v", r.TLS)
+		h.requests.Add(1)
+		auth := r.Header.Get("Proxy-Authorization")
+		sni := ""
+		if r.TLS != nil {
+			sni = r.TLS.ServerName
 		}
+		h.proxyAuths <- auth
+		h.proxySNIs <- sni
+
 		if r.Method != http.MethodConnect {
 			http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
 			return
 		}
-		connectTarget <- r.Host
+		h.connectAddrs <- r.Host
 
-		upstream, err := net.Dial("tcp", origin.Listener.Addr().String())
+		upstream, err := net.DialTimeout("tcp", upstreamAddr, 2*time.Second)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 			return
 		}
 		hijacker, ok := w.(http.Hijacker)
@@ -265,6 +307,7 @@ func testProbeSingleIPv6ThroughConnectProxy(t *testing.T, tlsProxy bool) {
 		_, _ = io.Copy(downstream, upstream)
 		_ = downstream.Close()
 	})
+
 	var proxy *httptest.Server
 	if tlsProxy {
 		proxy = httptest.NewTLSServer(proxyHandler)
@@ -284,25 +327,227 @@ func testProbeSingleIPv6ThroughConnectProxy(t *testing.T, tlsProxy bool) {
 		}
 		proxyURL.Host = net.JoinHostPort("localhost", port)
 	}
-	colo, err := probeSingleIP("2001:db8::1234", ProbeOptions{ProxyURL: proxyURL})
+	h.proxyURL = proxyURL
+	return h
+}
+
+func TestProbeSingleIPv6ThroughConnectProxy(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		tlsProxy  bool
+		withCreds bool
+	}{
+		{name: "HTTP"},
+		{name: "HTTPS", tlsProxy: true},
+		{name: "HTTP with credentials", withCreds: true},
+		{name: "HTTPS with credentials", tlsProxy: true, withCreds: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testProbeSingleIPv6ThroughConnectProxy(t, tt.tlsProxy, tt.withCreds)
+		})
+	}
+}
+
+func testProbeSingleIPv6ThroughConnectProxy(t *testing.T, tlsProxy, withCreds bool) {
+	t.Helper()
+
+	originRequests := atomic.Int32{}
+	originErrs := make(chan error, 16)
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originRequests.Add(1)
+		if got, want := r.Host, "speed.cloudflare.com"; got != want {
+			originErrs <- fmt.Errorf("HTTP host mismatch: got %q want %q", got, want)
+		}
+		if r.TLS == nil || r.TLS.ServerName != "speed.cloudflare.com" {
+			originErrs <- fmt.Errorf("TLS server name mismatch: got %#v", r.TLS)
+		}
+		if r.URL.Path != "/cdn-cgi/trace" {
+			originErrs <- fmt.Errorf("path mismatch: got %q", r.URL.Path)
+		}
+		fmt.Fprintln(w, "colo=FRA")
+	}))
+	t.Cleanup(origin.Close)
+
+	h := startLocalConnectProxy(t, tlsProxy, origin.Listener.Addr().String())
+	opts := ProbeOptions{ProxyURL: h.proxyURL, Insecure: true}
+	wantAuth := ""
+	if withCreds {
+		user, pass := "probe-user", "silent-secret"
+		u := *h.proxyURL
+		u.User = url.UserPassword(user, pass)
+		opts.ProxyURL = &u
+		wantAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+	}
+
+	colo, err := probeSingleIP("2001:db8::1234", opts)
 	if err != nil {
 		t.Fatalf("probeSingleIP returned error: %v", err)
 	}
 	if colo != "FRA" {
 		t.Fatalf("colo mismatch: got %q want FRA", colo)
 	}
-
-	select {
-	case got := <-connectTarget:
-		if want := "[2001:db8::1234]:443"; got != want {
-			t.Fatalf("CONNECT target mismatch: got %q want %q", got, want)
+	if got := <-h.connectAddrs; got != "[2001:db8::1234]:443" {
+		t.Fatalf("CONNECT target mismatch: got %q want [2001:db8::1234]:443", got)
+	}
+	if got := <-h.proxyAuths; got != wantAuth {
+		t.Fatalf("Proxy-Authorization mismatch: got %q want %q", got, wantAuth)
+	}
+	if tlsProxy {
+		if got := <-h.proxySNIs; got != "localhost" {
+			t.Fatalf("proxy TLS SNI mismatch: got %q want localhost", got)
 		}
-	default:
-		t.Fatal("proxy did not receive CONNECT request")
 	}
 	select {
-	case err := <-requestErr:
+	case err := <-originErrs:
 		t.Fatal(err)
 	default:
+	}
+	if originRequests.Load() != 1 {
+		t.Fatalf("expected 1 origin request, got %d", originRequests.Load())
+	}
+}
+
+func TestProbeSingleIPVerifiesCertificatesUnlessInsecure(t *testing.T) {
+	t.Run("origin certificate verified through proxy", func(t *testing.T) {
+		originRequests := atomic.Int32{}
+		origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			originRequests.Add(1)
+			fmt.Fprintln(w, "colo=FRA")
+		}))
+		t.Cleanup(origin.Close)
+
+		h := startLocalConnectProxy(t, false, origin.Listener.Addr().String())
+
+		_, err := probeSingleIP("2001:db8::1234", ProbeOptions{ProxyURL: h.proxyURL, Insecure: false})
+		if err == nil {
+			t.Fatal("expected self-signed origin certificate to be rejected when Insecure=false")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "certificate") {
+			t.Fatalf("expected certificate verification error, got: %v", err)
+		}
+		if originRequests.Load() != 0 {
+			t.Fatalf("origin HTTP handler reached despite failed TLS verification (%d requests)", originRequests.Load())
+		}
+
+		colo, err := probeSingleIP("2001:db8::1234", ProbeOptions{ProxyURL: h.proxyURL, Insecure: true})
+		if err != nil || colo != "FRA" {
+			t.Fatalf("expected success with Insecure=true, got colo=%q err=%v", colo, err)
+		}
+	})
+
+	t.Run("HTTPS proxy certificate verified before CONNECT", func(t *testing.T) {
+		originRequests := atomic.Int32{}
+		origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			originRequests.Add(1)
+			fmt.Fprintln(w, "colo=FRA")
+		}))
+		t.Cleanup(origin.Close)
+
+		h := startLocalConnectProxy(t, true, origin.Listener.Addr().String())
+
+		_, err := probeSingleIP("2001:db8::1234", ProbeOptions{ProxyURL: h.proxyURL, Insecure: false})
+		if err == nil {
+			t.Fatal("expected self-signed HTTPS proxy certificate to be rejected when Insecure=false")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "certificate") {
+			t.Fatalf("expected proxy certificate verification error, got: %v", err)
+		}
+		if h.requests.Load() != 0 {
+			t.Fatalf("proxy received HTTP requests despite failed proxy TLS verification: %d", h.requests.Load())
+		}
+		if originRequests.Load() != 0 {
+			t.Fatalf("origin reached despite failed proxy TLS verification: %d", originRequests.Load())
+		}
+
+		colo, err := probeSingleIP("2001:db8::1234", ProbeOptions{ProxyURL: h.proxyURL, Insecure: true})
+		if err != nil || colo != "FRA" {
+			t.Fatalf("expected success with Insecure=true, got colo=%q err=%v", colo, err)
+		}
+	})
+}
+
+func TestProbeSingleIPProxyCredentialsNeverLeak(t *testing.T) {
+	password := "top-secret-password-123"
+	for _, scheme := range []string{"http", "https", "ftp"} {
+		proxyURL := &url.URL{
+			Scheme: scheme,
+			Host:   "127.0.0.1:1",
+			User:   url.UserPassword("alice", password),
+		}
+		_, err := probeSingleIP("2001:db8::1234", ProbeOptions{ProxyURL: proxyURL, Insecure: false})
+		if err == nil {
+			t.Fatalf("expected probe failure through unreachable/invalid proxy (%s)", scheme)
+		}
+		if strings.Contains(err.Error(), password) {
+			t.Fatalf("proxy password leaked in error: %v", err)
+		}
+	}
+}
+
+func TestProbeSingleIPDirectLocalTLSAndRedirects(t *testing.T) {
+	var serveRedirect atomic.Bool
+	originRequests := atomic.Int32{}
+	originErrs := make(chan error, 16)
+
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originRequests.Add(1)
+		if r.Host != "speed.cloudflare.com" {
+			originErrs <- fmt.Errorf("unexpected Host header: %q", r.Host)
+		}
+		if r.TLS == nil || r.TLS.ServerName != "speed.cloudflare.com" {
+			originErrs <- fmt.Errorf("unexpected origin SNI: %#v", r.TLS)
+		}
+		if serveRedirect.Load() {
+			w.Header().Set("Location", "https://speed.cloudflare.com/other")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		fmt.Fprintln(w, "ip=203.0.113.4\ncolo=SJC")
+	}))
+	_ = origin.Listener.Close()
+	ln, err := net.Listen("tcp4", "127.0.0.1:443")
+	if err != nil {
+		origin.Close()
+		t.Skipf("cannot bind local 127.0.0.1:443 for direct probe test: %v", err)
+	}
+	origin.Listener = ln
+	origin.StartTLS()
+	t.Cleanup(origin.Close)
+
+	// Environment proxies must not divert a direct probe.
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("http_proxy", "http://127.0.0.1:1")
+	t.Setenv("https_proxy", "http://127.0.0.1:1")
+
+	colo, err := probeSingleIP("127.0.0.1", ProbeOptions{Insecure: true})
+	if err != nil || colo != "SJC" {
+		t.Fatalf("direct probe failed: colo=%q err=%v", colo, err)
+	}
+
+	colo, err = probeSingleIP("127.0.0.1", ProbeOptions{InterfaceOrIP: "127.0.0.1", Insecure: true})
+	if err != nil || colo != "SJC" {
+		t.Fatalf("source-bound direct probe failed: colo=%q err=%v", colo, err)
+	}
+
+	if _, err := probeSingleIP("127.0.0.1", ProbeOptions{Insecure: false}); err == nil {
+		t.Fatal("expected direct probe with Insecure=false to reject self-signed cert")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "certificate") {
+		t.Fatalf("expected certificate verification error, got: %v", err)
+	}
+
+	select {
+	case err := <-originErrs:
+		t.Fatal(err)
+	default:
+	}
+
+	before := originRequests.Load()
+	serveRedirect.Store(true)
+	if _, err := probeSingleIP("127.0.0.1", ProbeOptions{Insecure: true}); err == nil {
+		t.Fatal("expected probe redirect (302) to be rejected")
+	}
+	if after := originRequests.Load(); after != before+1 {
+		t.Fatalf("probe followed redirect: origin received %d requests, expected %d", after, before+1)
 	}
 }

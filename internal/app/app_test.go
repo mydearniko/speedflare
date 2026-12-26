@@ -1,643 +1,426 @@
 package app
 
 import (
-	"bytes"
 	"context"
-	"errors"
-	"fmt"
+	"crypto/tls"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/mydearniko/speedflare/internal/client"
 	"github.com/mydearniko/speedflare/internal/data"
 )
 
-type roundTripperFunc func(*http.Request) (*http.Response, error)
+type acRT func(*http.Request) (*http.Response, error)
 
-func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
+func (f acRT) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type acRC struct {
+	io.ReadCloser
+	ch chan struct{}
 }
 
-func TestThroughputRecorderSeparatesWarmupFromMeasuredBytes(t *testing.T) {
-	recorder := newThroughputRecorder(time.Now(), 40*time.Millisecond, 120*time.Millisecond)
-
-	recorder.Add(1000)
-	time.Sleep(60 * time.Millisecond)
-	recorder.Add(4000)
-	time.Sleep(40 * time.Millisecond)
-	recorder.Add(6000)
-	time.Sleep(140 * time.Millisecond)
-	recorder.Add(8000)
-
-	if got, want := recorder.totalBytes.Load(), int64(19000); got != want {
-		t.Fatalf("total bytes mismatch: got %d want %d", got, want)
-	}
-	if got, want := recorder.measuredBytes.Load(), int64(10000); got != want {
-		t.Fatalf("measured bytes mismatch: got %d want %d", got, want)
-	}
-}
-
-func TestThroughputRecorderFallsBackBeforeWarmupCompletes(t *testing.T) {
-	recorder := newThroughputRecorder(time.Now(), time.Second, time.Second)
-
-	recorder.Add(5000)
-	time.Sleep(50 * time.Millisecond)
-	summary := recorder.summarize(time.Now())
-
-	if summary.mbps <= 0 {
-		t.Fatalf("expected fallback throughput to be positive, got %.2f", summary.mbps)
-	}
-	if summary.dataMB <= 0 {
-		t.Fatalf("expected positive data usage, got %.4f", summary.dataMB)
-	}
-}
-
-func TestThroughputRecorderUnlimitedMeasureKeepsAccumulating(t *testing.T) {
-	recorder := newThroughputRecorder(time.Now(), 20*time.Millisecond, 0)
-
-	recorder.Add(1000)
-	time.Sleep(30 * time.Millisecond)
-	recorder.Add(4000)
-	time.Sleep(50 * time.Millisecond)
-	recorder.Add(6000)
-
-	if got, want := recorder.totalBytes.Load(), int64(11000); got != want {
-		t.Fatalf("total bytes mismatch: got %d want %d", got, want)
-	}
-	if got, want := recorder.measuredBytes.Load(), int64(10000); got != want {
-		t.Fatalf("measured bytes mismatch: got %d want %d", got, want)
-	}
-
-	if got := recorder.measuredDuration(time.Now()); got < 50*time.Millisecond {
-		t.Fatalf("expected measured duration to keep growing in continuous mode, got %v", got)
-	}
-}
-
-func TestLiveSpeedEstimatorReturnsImmediateNumericEstimate(t *testing.T) {
-	now := time.Now()
-	recorder := &throughputRecorder{
-		start:       now.Add(-700 * time.Millisecond),
-		warmup:      speedTestWarmup,
-		measure:     speedTestMeasure,
-		firstByteCh: make(chan struct{}),
-	}
-	recorder.firstByteNs.Store(0)
-	recorder.totalBytes.Store(12_000_000)
-
-	estimator := newLiveSpeedEstimator(recorder)
-	mbps := estimator.current(now)
-	if mbps <= 0 {
-		t.Fatalf("expected positive live Mbps estimate, got %.2f", mbps)
-	}
-}
-
-func TestLiveSpeedEstimatorUsesRollingWindow(t *testing.T) {
-	now := time.Now()
-	recorder := &throughputRecorder{
-		start:       now.Add(-2 * time.Second),
-		warmup:      speedTestWarmup,
-		measure:     speedTestMeasure,
-		firstByteCh: make(chan struct{}),
-	}
-	estimator := newLiveSpeedEstimator(recorder)
-
-	recorder.firstByteNs.Store(0)
-	recorder.totalBytes.Store(10_000_000)
-	first := estimator.current(now.Add(-900 * time.Millisecond))
-	recorder.totalBytes.Store(34_000_000)
-	second := estimator.current(now)
-
-	if first <= 0 {
-		t.Fatalf("expected first estimate to be positive, got %.2f", first)
-	}
-	if second <= first {
-		t.Fatalf("expected rolling estimate to react to increased throughput, got first %.2f second %.2f", first, second)
-	}
-}
-
-func TestUploadLiveSpeedEstimatorDampensShortBursts(t *testing.T) {
-	now := time.Now()
-	recorder := &throughputRecorder{
-		start:       now.Add(-2500 * time.Millisecond),
-		warmup:      0,
-		measure:     speedTestMeasure,
-		firstByteCh: make(chan struct{}),
-	}
-	recorder.firstByteNs.Store(0)
-
-	estimator := newLiveSpeedEstimatorWithConfig(recorder, uploadLiveSpeedEstimatorConfig)
-
-	recorder.totalBytes.Store(100_000_000)
-	recorder.measuredBytes.Store(100_000_000)
-	first := estimator.current(now)
-
-	recorder.totalBytes.Store(180_000_000)
-	recorder.measuredBytes.Store(180_000_000)
-	second := estimator.current(now.Add(100 * time.Millisecond))
-
-	if first <= 0 {
-		t.Fatalf("expected positive first estimate, got %.2f", first)
-	}
-	if second > first*1.25 {
-		t.Fatalf("expected upload live estimate to dampen a short burst, got first %.2f second %.2f", first, second)
-	}
-}
-
-func TestBidirectionalModeRunsLatencyAndBothThroughputDirections(t *testing.T) {
-	if !TestModeBidirectional.runsLatency() {
-		t.Fatal("expected bidirectional mode to run latency")
-	}
-	if !TestModeBidirectional.runsDownload() {
-		t.Fatal("expected bidirectional mode to run download")
-	}
-	if !TestModeBidirectional.runsUpload() {
-		t.Fatal("expected bidirectional mode to run upload")
-	}
-}
-
-func TestUploadStreamCountsBytesRead(t *testing.T) {
-	recorder := newThroughputRecorder(time.Now(), 0, time.Second)
-	stream := newUploadStream(context.Background(), recorder, 32*1024, nil)
-	buf := make([]byte, 32*1024)
-
-	n, err := stream.Read(buf)
-	if err != nil {
-		t.Fatalf("unexpected read error: %v", err)
-	}
-	if n != len(buf) {
-		t.Fatalf("read length mismatch: got %d want %d", n, len(buf))
-	}
-
-	if got, want := recorder.totalBytes.Load(), int64(len(buf)); got != want {
-		t.Fatalf("total bytes mismatch: got %d want %d", got, want)
-	}
-	if got, want := recorder.measuredBytes.Load(), int64(len(buf)); got != want {
-		t.Fatalf("measured bytes mismatch: got %d want %d", got, want)
-	}
-}
-
-func TestUploadStreamStopsAtConfiguredSize(t *testing.T) {
-	recorder := newThroughputRecorder(time.Now(), 0, time.Second)
-	stream := newUploadStream(context.Background(), recorder, 40*1024, nil)
-	buf := make([]byte, 32*1024)
-
-	n, err := stream.Read(buf)
-	if err != nil {
-		t.Fatalf("unexpected first read error: %v", err)
-	}
-	if n != 32*1024 {
-		t.Fatalf("first read length mismatch: got %d want %d", n, 32*1024)
-	}
-
-	n, err = stream.Read(buf)
-	if err != nil {
-		t.Fatalf("unexpected second read error: %v", err)
-	}
-	if n != 8*1024 {
-		t.Fatalf("second read length mismatch: got %d want %d", n, 8*1024)
-	}
-
-	n, err = stream.Read(buf)
-	if err != io.EOF {
-		t.Fatalf("expected EOF after configured size, got n=%d err=%v", n, err)
-	}
-	if got, want := recorder.totalBytes.Load(), int64(40*1024); got != want {
-		t.Fatalf("total bytes mismatch: got %d want %d", got, want)
-	}
-}
-
-func TestUploadStreamStopsBeforeRecordingWhenLimitWaitIsCanceled(t *testing.T) {
-	recorder := newThroughputRecorder(time.Now(), 0, time.Second)
-	limiter := newBandwidthLimiter(0.008) // 1 KB/s
-	ctx, cancel := context.WithCancel(context.Background())
-	stream := newUploadStream(ctx, recorder, 32*1024, limiter)
-	buf := make([]byte, 32*1024)
-
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel()
-	}()
-	n, err := stream.Read(buf)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context cancellation, got n=%d err=%v", n, err)
-	}
-	if n != 0 {
-		t.Fatalf("expected no bytes after canceled limiter wait, got %d", n)
-	}
-	if got := recorder.totalBytes.Load(); got != 0 {
-		t.Fatalf("expected canceled bytes not to be recorded, got %d", got)
-	}
-}
-
-func TestThroughputClientDisablesClientTimeout(t *testing.T) {
-	transport := &http.Transport{ForceAttemptHTTP2: true}
-	base := &http.Client{
-		Transport: transport,
-		Timeout:   30 * time.Second,
-	}
-
-	got := throughputClient(base)
-	if got == base {
-		t.Fatalf("expected throughputClient to clone timed client")
-	}
-	if got.Timeout != 0 {
-		t.Fatalf("expected throughput client timeout to be disabled, got %v", got.Timeout)
-	}
-	gotTransport, ok := got.Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("expected throughput transport to be *http.Transport, got %T", got.Transport)
-	}
-	if gotTransport == transport {
-		t.Fatal("expected throughput transport to be cloned")
-	}
-	if gotTransport.ForceAttemptHTTP2 {
-		t.Fatal("expected throughput transport to disable HTTP/2")
-	}
-	if gotTransport.TLSNextProto == nil {
-		t.Fatal("expected throughput transport to disable automatic HTTP/2 with an empty TLSNextProto map")
-	}
-	if base.Timeout != 30*time.Second {
-		t.Fatalf("expected base client timeout to remain unchanged, got %v", base.Timeout)
-	}
-}
-
-func TestRunTestPassesTimeoutlessClientToWorker(t *testing.T) {
-	base := &http.Client{
-		Transport: &http.Transport{},
-		Timeout:   30 * time.Second,
-	}
-
-	observedTimeout := make(chan time.Duration, 1)
-	runTest("Upload:", func(ctx context.Context, recorder *throughputRecorder, client *http.Client, continuous bool, limiter *bandwidthLimiter) {
-		observedTimeout <- client.Timeout
-		recorder.Add(128 * 1024)
-	}, base, false, 1, true, false, 0)
-
-	select {
-	case got := <-observedTimeout:
-		if got != 0 {
-			t.Fatalf("expected worker to receive timeoutless client, got %v", got)
-		}
-	default:
-		t.Fatal("expected worker to observe throughput client")
-	}
-
-	if base.Timeout != 30*time.Second {
-		t.Fatalf("expected base client timeout to remain unchanged, got %v", base.Timeout)
-	}
-}
-
-func TestRunTestSharesOneBandwidthLimiterAcrossWorkers(t *testing.T) {
-	base := &http.Client{Transport: &http.Transport{}}
-	observed := make(chan *bandwidthLimiter, 3)
-
-	runTest("Download:", func(ctx context.Context, recorder *throughputRecorder, client *http.Client, continuous bool, limiter *bandwidthLimiter) {
-		observed <- limiter
-		recorder.Add(128 * 1024)
-	}, base, true, 3, true, false, 40)
-
-	var shared *bandwidthLimiter
-	for range 3 {
-		limiter := <-observed
-		if limiter == nil {
-			t.Fatal("expected a configured limiter")
-		}
-		if shared == nil {
-			shared = limiter
-		} else if limiter != shared {
-			t.Fatal("expected all workers to share one aggregate limiter")
-		}
-	}
-	if got, want := shared.bytesPerSecond, 5_000_000.0; got != want {
-		t.Fatalf("limiter rate mismatch: got %.0f bytes/s want %.0f", got, want)
-	}
-}
-
-func TestRunBidirectionalTestStartsBothDirectionsTogether(t *testing.T) {
-	base := &http.Client{
-		Transport: &http.Transport{},
-		Timeout:   30 * time.Second,
-	}
-
-	started := make(chan string, 2)
-	release := make(chan struct{})
-	worker := func(name string) throughputWorker {
-		return func(ctx context.Context, recorder *throughputRecorder, client *http.Client, continuous bool, limiter *bandwidthLimiter) {
-			if client.Timeout != 0 {
-				t.Errorf("%s worker received client timeout %v, want 0", name, client.Timeout)
-			}
-			started <- name
-			select {
-			case <-ctx.Done():
-				return
-			case <-release:
-				recorder.Add(128 * 1024)
-			}
-		}
-	}
-
-	type result struct {
-		download data.Speed
-		upload   data.Speed
-	}
-	resultCh := make(chan result, 1)
-	go func() {
-		download, upload := runBidirectionalTest(
-			worker("download"),
-			worker("upload"),
-			base,
-			false,
-			1,
-			true,
-			false,
-			0,
-			0,
-		)
-		resultCh <- result{download: download, upload: upload}
-	}()
-
-	seen := make(map[string]bool)
-	for len(seen) < 2 {
+func (b *acRC) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
 		select {
-		case name := <-started:
-			seen[name] = true
-		case <-time.After(time.Second):
-			t.Fatal("upload and download workers did not start concurrently")
-		}
-	}
-	close(release)
-
-	select {
-	case got := <-resultCh:
-		if got.download.DataMB <= 0 {
-			t.Fatalf("expected positive download data, got %.4f", got.download.DataMB)
-		}
-		if got.upload.DataMB <= 0 {
-			t.Fatalf("expected positive upload data, got %.4f", got.upload.DataMB)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("bidirectional test did not finish after workers completed")
-	}
-
-	if base.Timeout != 30*time.Second {
-		t.Fatalf("expected base client timeout to remain unchanged, got %v", base.Timeout)
-	}
-}
-
-func TestRunBidirectionalTestSupportsContinuousMode(t *testing.T) {
-	base := &http.Client{
-		Transport: &http.Transport{},
-		Timeout:   30 * time.Second,
-	}
-
-	observed := make(chan string, 2)
-	worker := func(name string) throughputWorker {
-		return func(ctx context.Context, recorder *throughputRecorder, client *http.Client, continuous bool, limiter *bandwidthLimiter) {
-			if !continuous {
-				t.Errorf("%s worker did not receive continuous mode", name)
-			}
-			if recorder.measure != 0 {
-				t.Errorf("%s recorder measure window = %v, want unlimited", name, recorder.measure)
-			}
-			wantBytesPerSecond := map[string]float64{
-				"download": 10_000_000,
-				"upload":   2_500_000,
-			}[name]
-			if limiter == nil || limiter.bytesPerSecond != wantBytesPerSecond {
-				t.Errorf("%s limiter = %#v, want %.0f bytes/s", name, limiter, wantBytesPerSecond)
-			}
-			recorder.Add(128 * 1024)
-			observed <- name
-		}
-	}
-
-	download, upload := runBidirectionalTest(
-		worker("download"),
-		worker("upload"),
-		base,
-		false,
-		1,
-		true,
-		true,
-		80,
-		20,
-	)
-
-	if download.DataMB <= 0 || upload.DataMB <= 0 {
-		t.Fatalf("expected data from both directions, got download %.4f MB upload %.4f MB", download.DataMB, upload.DataMB)
-	}
-	seen := map[string]bool{}
-	for range 2 {
-		select {
-		case name := <-observed:
-			seen[name] = true
+		case b.ch <- struct{}{}:
 		default:
-			t.Fatal("expected both continuous workers to run")
 		}
 	}
-	if !seen["download"] || !seen["upload"] {
-		t.Fatalf("expected both directions, got %v", seen)
-	}
+	return n, err
 }
 
-func TestMeasureLatencyUsesHTTPProbeWhenProxyConfigured(t *testing.T) {
-	var requests int32
-	errCh := make(chan error, 1)
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&requests, 1)
-		if got, want := r.URL.String(), "http://speed.cloudflare.test/cdn-cgi/trace"; got != want {
-			select {
-			case errCh <- fmt.Errorf("unexpected proxied request URL: got %q want %q", got, want):
-			default:
-			}
-			http.Error(w, "unexpected URL", http.StatusBadGateway)
+func acTargetClient(t *testing.T, target string) *http.Client {
+	t.Helper()
+	_, host, _ := strings.Cut(target, "://")
+	tr := &http.Transport{Proxy: nil}
+	t.Cleanup(tr.CloseIdleConnections)
+	return &http.Client{Transport: acRT(func(req *http.Request) (*http.Response, error) {
+		r2 := req.Clone(req.Context())
+		r2.URL.Scheme, r2.URL.Host, r2.Host = "http", host, ""
+		return tr.RoundTrip(r2)
+	})}
+}
+
+func acServer(t *testing.T, h http.Handler) *http.Client {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return acTargetClient(t, srv.URL)
+}
+
+func acOpts(mode TestMode) RunOptions {
+	return RunOptions{Mode: mode, Workers: 2, LatencyAttempts: 2, JSONOutput: true, SuppressIntro: true, Locations: []data.Location{{IATA: "SJC", City: "San Jose", CCA2: "US"}}}
+}
+
+func acMux(down, up http.HandlerFunc, hits *atomic.Int64) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits != nil {
+			hits.Add(1)
+		}
+		h := map[string]http.HandlerFunc{"/cdn-cgi/trace": func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ip=1.2.3.4\ncolo=SJC\n")) }, "/__down": down, "/__up": up}[r.URL.Path]
+		if h == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	}))
-	t.Cleanup(proxy.Close)
-
-	originalProbeURL := latencyProbeURL
-	latencyProbeURL = "http://speed.cloudflare.test/cdn-cgi/trace"
-	t.Cleanup(func() {
-		latencyProbeURL = originalProbeURL
+		h(w, r)
 	})
+}
 
-	proxyURL, err := url.Parse(proxy.URL)
-	if err != nil {
-		t.Fatalf("parse proxy URL: %v", err)
-	}
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(proxyURL),
-		},
-	}
+func acStatusH(code int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code) }
+}
 
-	result, err := measureLatency(httpClient, 2)
-	if err != nil {
+func acStreamDown(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	buf, tk := make([]byte, 32768), time.NewTicker(5*time.Millisecond)
+	defer tk.Stop()
+	for {
 		select {
-		case handlerErr := <-errCh:
-			t.Fatal(handlerErr)
-		default:
+		case <-r.Context().Done():
+			return
+		case <-tk.C:
+			if _, err := w.Write(buf); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
 		}
-		t.Fatalf("measureLatency returned error: %v", err)
 	}
-	if result.Avg <= 0 {
-		t.Fatalf("expected positive average latency, got %.2f", result.Avg)
+}
+
+func acHealthyUp(w http.ResponseWriter, r *http.Request) { // full body required for 200
+	n, err := io.Copy(io.Discard, r.Body)
+	if err != nil || (r.ContentLength >= 0 && n != r.ContentLength) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
 	}
-	if got, want := atomic.LoadInt32(&requests), int32(2); got != want {
-		t.Fatalf("proxy request count mismatch: got %d want %d", got, want)
-	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func acWait[T any](t *testing.T, ch <-chan T) (v T) {
+	t.Helper()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
 	select {
-	case err := <-errCh:
+	case v = <-ch:
+		return v
+	case <-timer.C:
+		t.Fatal("timed out waiting on test channel")
+		return v
+	}
+}
+
+func acRun(t *testing.T, ctx context.Context, c *http.Client, o RunOptions, down, up bool) (dl, ul data.Speed, err error) {
+	t.Helper()
+	type outcome struct {
+		dl, ul data.Speed
+		err    error
+	}
+	ch := make(chan outcome, 1) // buffered so a late finisher never blocks after timeout
+	go func() {
+		dl, ul, err := runTransfers(ctx, c, o, down, up)
+		ch <- outcome{dl, ul, err}
+	}()
+	timer := time.NewTimer(4 * time.Second)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.dl, r.ul, r.err
+	case <-timer.C:
+		t.Fatal("runTransfers exceeded timeout guard")
+		return dl, ul, err
+	}
+}
+
+func acRunSpeed(t *testing.T, c *http.Client, o RunOptions) (res *data.TestResult, err error) {
+	t.Helper()
+	type outcome struct {
+		res *data.TestResult
+		err error
+	}
+	ch := make(chan outcome, 1) // buffered so a late finisher never blocks after timeout
+	go func() {
+		res, err := RunSpeedTest(c, o)
+		ch <- outcome{res, err}
+	}()
+	timer := time.NewTimer(4 * time.Second)
+	defer timer.Stop()
+	select {
+	case got := <-ch:
+		if got.err != nil && got.res != nil {
+			t.Fatalf("RunSpeedTest returned non-nil result on failure: res=%+v err=%v", got.res, got.err)
+		}
+		return got.res, got.err
+	case <-timer.C:
+		t.Fatal("RunSpeedTest exceeded timeout guard (context ignored?)")
+		return nil, nil
+	}
+}
+
+func TestThroughputClientTransportHTTP1Only(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS.ServerName != "speed.cloudflare.com" {
+			t.Errorf("unexpected SNI: %q", r.TLS.ServerName)
+		}
+		w.Write([]byte("ok"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	tr := &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "speed.cloudflare.com"}}
+	defer tr.CloseIdleConnections()
+	proto := func(rt http.RoundTripper) int {
+		r, err := (&http.Client{Transport: rt, Timeout: 2 * time.Second}).Get(srv.URL)
+		if err != nil {
+			t.Fatalf("GET: %v", err)
+		}
+		defer r.Body.Close()
+		io.Copy(io.Discard, r.Body)
+		return r.ProtoMajor
+	}
+	if proto(tr) != 2 {
+		t.Fatal("HTTP/2 transport failed to initialize")
+	}
+	base := &http.Client{Timeout: 50 * time.Millisecond, Transport: tr}
+	tc := throughputClient(base)
+	gotTr, ok := tc.Transport.(*http.Transport)
+	directTr := throughputTransport(tr)
+	bt, btOK := throughputRoundTripper(&client.BrowserTransport{Transport: tr}).(*client.BrowserTransport)
+	defer tc.CloseIdleConnections()
+	defer bt.CloseIdleConnections()
+	if tc == base || tc.Timeout != 0 || !ok || gotTr == tr || gotTr.ForceAttemptHTTP2 || gotTr.TLSNextProto == nil || len(gotTr.TLSNextProto) != 0 || directTr.ForceAttemptHTTP2 || !btOK || bt.Transport.ForceAttemptHTTP2 {
+		t.Fatal("throughput transport/client not configured for HTTP/1 without timeout")
+	}
+	if proto(gotTr) != 1 || proto(bt) != 1 || proto(tr) != 2 || base.Timeout != 50*time.Millisecond || base.Transport != tr {
+		t.Fatal("throughput transport negotiated h2 or original client/transport mutated")
+	}
+}
+
+type acFailRow struct {
+	name                 string
+	d, u                 http.HandlerFunc
+	down, up             bool
+	single, cont         bool
+	maxHits              int64
+	ctxD                 time.Duration
+	checkCtx, wantCtxErr bool
+}
+
+func TestRunTransfersFailuresAndFreshContext(t *testing.T) {
+	rows := []acFailRow{}
+	for _, code := range []int{400, 403, 404, 429, 500, 502, 503} {
+		rows = append(rows, acFailRow{name: http.StatusText(code), d: acStatusH(code), down: true, maxHits: 2, ctxD: 2 * time.Second, checkCtx: true})
+	}
+	rows = append(rows,
+		acFailRow{name: "upload 503", u: acStatusH(503), up: true, maxHits: 2, ctxD: 2 * time.Second, checkCtx: true},
+		acFailRow{name: "single-conn 503", d: acStatusH(503), down: true, single: true, maxHits: 1, ctxD: 2 * time.Second, checkCtx: true},
+		acFailRow{name: "redirect", d: func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/cdn-cgi/trace", http.StatusFound) }, down: true, single: true, maxHits: 1, ctxD: 2 * time.Second, checkCtx: true},
+		acFailRow{name: "partial EOF", d: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", "1000000")
+			w.Write(make([]byte, 32768))
+		}, down: true, maxHits: 2, ctxD: 2 * time.Second, checkCtx: true},
+		acFailRow{name: "hang 25ms base timeout", d: func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }, down: true, single: true, maxHits: 1, ctxD: 300 * time.Millisecond, checkCtx: true, wantCtxErr: true},
+		acFailRow{name: "continuous 429 retry-after 30", d: func(w http.ResponseWriter, r *http.Request) { w.Header().Set("Retry-After", "30"); w.WriteHeader(429) }, down: true, cont: true, maxHits: 4, ctxD: 600 * time.Millisecond},
+	)
+	for _, tc := range rows {
+		var hits atomic.Int64
+		c := acServer(t, acMux(tc.d, tc.u, &hits))
+		c.Timeout = 25 * time.Millisecond // must be cleared for throughput and never mutated
+		ctx, cancel := context.WithTimeout(context.Background(), tc.ctxD)
+		t.Cleanup(cancel)
+		o := acOpts(TestModeBidirectional)
+		o.SingleConnection, o.Continuous = tc.single, tc.cont
+		dl, ul, err := acRun(t, ctx, c, o, tc.down, tc.up)
+		ctxErr := ctx.Err()
+		cancel()
+		if err == nil || dl.Mbps != 0 || ul.Mbps != 0 || c.Timeout != 25*time.Millisecond || hits.Load() < 1 || hits.Load() > tc.maxHits {
+			t.Fatalf("%s: dl=%+v ul=%+v err=%v baseTimeout=%v hits=%d", tc.name, dl, ul, err, c.Timeout, hits.Load())
+		}
+		if tc.checkCtx && (ctxErr != nil) != tc.wantCtxErr {
+			t.Fatalf("%s: unexpected ctx.Err()=%v (want non-nil=%v)", tc.name, ctxErr, tc.wantCtxErr)
+		}
+	}
+}
+
+func TestRunTransfersFreshContextAfterInternalCancel(t *testing.T) {
+	var hits atomic.Int64
+	c := acServer(t, acMux(acStatusH(503), nil, &hits))
+	ctx := context.Background()
+	acRun(t, ctx, c, acOpts(TestModeDownloadOnly), true, false)
+	prev := hits.Load()
+	// Same caller ctx and client reused after first run canceled internally: second run issues fresh work.
+	_, _, err := acRun(t, ctx, c, acOpts(TestModeDownloadOnly), true, false)
+	if err == nil || ctx.Err() != nil || hits.Load() <= prev {
+		t.Fatalf("second run on same ctx failed to start fresh work: err=%v hits %d->%d", err, prev, hits.Load())
+	}
+}
+
+func TestPartialDirectionFailure(t *testing.T) {
+	for _, failDown := range []bool{false, true} {
+		bad := acStatusH(http.StatusBadGateway)
+		c := acServer(t, acMux(map[bool]http.HandlerFunc{false: acStreamDown, true: bad}[failDown], map[bool]http.HandlerFunc{false: bad, true: acHealthyUp}[failDown], nil))
+		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		t.Cleanup(cancel)
+		_, _, err := acRun(t, ctx, c, acOpts(TestModeBidirectional), true, true)
+		ctxErr := ctx.Err()
+		cancel()
+		_, rerr := acRunSpeed(t, c, acOpts(TestModeBidirectional))
+		if err == nil || ctxErr != nil || rerr == nil {
+			t.Fatalf("failDown=%v: partial failure not rejected promptly: runErr=%v ctxErr=%v speedTestErr=%v", failDown, err, ctxErr, rerr)
+		}
+	}
+}
+
+func TestRefusedEndpoint(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
-	default:
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c := acTargetClient(t, "http://"+addr)
+	dl, ul, rerr := acRun(t, ctx, c, acOpts(TestModeBidirectional), true, true)
+	_, serr := acRunSpeed(t, c, acOpts(TestModeDefault))
+	if rerr == nil || ctx.Err() != nil || dl.Mbps != 0 || ul.Mbps != 0 || serr == nil {
+		t.Fatalf("refused endpoint accepted: rerr=%v serr=%v ctxErr=%v", rerr, serr, ctx.Err())
 	}
 }
 
-func TestDownloadWorkerRestartsRequestsUntilContextCanceled(t *testing.T) {
-	recorder := newThroughputRecorder(time.Now(), 0, 0)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	payload := bytes.Repeat([]byte("d"), 32*1024)
-	var calls int32
-	client := &http.Client{
-		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			call := atomic.AddInt32(&calls, 1)
-			if call == 3 {
-				cancel()
+func TestRunSpeedTestModesAndContext(t *testing.T) {
+	cases := []struct {
+		name               string
+		mode               TestMode
+		wantErr            bool
+		wantDown, wantUp   bool
+		eitherDir          bool
+		minTrace, maxTrace int64
+	}{
+		{"latency-only nil ctx", TestModeLatencyOnly, false, false, false, false, 2, 1 << 20},
+		{"download-only", TestModeDownloadOnly, true, true, false, false, 0, 1},
+		{"upload-only", TestModeUploadOnly, true, false, true, false, 0, 1},
+		{"bidirectional", TestModeBidirectional, true, false, false, true, 0, 1 << 20},
+		{"default", TestModeDefault, true, true, false, false, 2, 1 << 20},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var d, u, tr atomic.Int64
+			dh := func(w http.ResponseWriter, r *http.Request) { d.Add(1); w.WriteHeader(503) }
+			uh := func(w http.ResponseWriter, r *http.Request) { u.Add(1); w.WriteHeader(503) }
+			inner := acMux(dh, uh, nil)
+			c := acServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/cdn-cgi/trace" {
+					tr.Add(1)
+				}
+				inner.ServeHTTP(w, r)
+			}))
+			res, err := acRunSpeed(t, c, acOpts(tc.mode)) // nil Context defaults to Background
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}
-
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(bytes.NewReader(payload)),
-				Header:     make(http.Header),
-				Request:    req,
-			}, nil
-		}),
+			if !tc.wantErr && (res == nil || res.Latency.Value <= 0 || res.Download.Mbps != 0 || res.Upload.Mbps != 0) {
+				t.Fatalf("bad latency-only result: %+v", res)
+			}
+			dn, up, tn := d.Load(), u.Load(), tr.Load()
+			if tc.eitherDir {
+				// Concurrent sides race: one side's failure may cancel the other before its first request.
+				if dn+up < 1 || tn < tc.minTrace || tn > tc.maxTrace {
+					t.Fatalf("hits down=%d up=%d trace=%d, want >=1 attempted request and trace [%d,%d]", dn, up, tn, tc.minTrace, tc.maxTrace)
+				}
+			} else if (dn > 0) != tc.wantDown || (up > 0) != tc.wantUp || tn < tc.minTrace || tn > tc.maxTrace {
+				t.Fatalf("hits down=%d up=%d trace=%d, want down=%v up=%v trace [%d,%d]", dn, up, tn, tc.wantDown, tc.wantUp, tc.minTrace, tc.maxTrace)
+			}
+		})
 	}
 
-	downloadWorker(ctx, recorder, client, true, nil)
-
-	if got, want := atomic.LoadInt32(&calls), int32(3); got != want {
-		t.Fatalf("request count mismatch: got %d want %d", got, want)
-	}
-	if got, want := recorder.totalBytes.Load(), int64(3*len(payload)); got != want {
-		t.Fatalf("total bytes mismatch: got %d want %d", got, want)
+	// Pre-canceled opts.Context must be honored (not silently replaced by Background).
+	o := acOpts(TestModeDownloadOnly)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	o.Context = ctx
+	if _, err := acRunSpeed(t, acServer(t, acMux(acStreamDown, nil, nil)), o); err == nil {
+		t.Fatal("RunSpeedTest ignored pre-canceled opts.Context")
 	}
 }
 
-func TestUploadWorkerRestartsRequestsUntilContextCanceled(t *testing.T) {
-	recorder := newThroughputRecorder(time.Now(), 0, 0)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	chunkSize := 32 * 1024
-	var calls int32
-	client := &http.Client{
-		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			call := atomic.AddInt32(&calls, 1)
-			if req.ContentLength != uploadRequestBytes {
-				t.Fatalf("content length mismatch: got %d want %d", req.ContentLength, uploadRequestBytes)
-			}
-
-			buf := make([]byte, chunkSize)
-			if _, err := io.ReadFull(req.Body, buf); err != nil {
-				return nil, err
-			}
-			req.Body.Close()
-
-			if call == 3 {
-				cancel()
-			}
-
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(bytes.NewReader(nil)),
-				Header:     make(http.Header),
-				Request:    req,
-			}, nil
-		}),
-	}
-
-	uploadWorker(ctx, recorder, client, true, nil)
-
-	if got, want := atomic.LoadInt32(&calls), int32(3); got != want {
-		t.Fatalf("request count mismatch: got %d want %d", got, want)
-	}
-	if got, want := recorder.totalBytes.Load(), int64(3*chunkSize); got != want {
-		t.Fatalf("total bytes mismatch: got %d want %d", got, want)
-	}
-}
-
-func TestUploadWorkerRetriesDoErrorsInContinuousMode(t *testing.T) {
-	recorder := newThroughputRecorder(time.Now(), 0, 0)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	var calls int32
-	client := &http.Client{
-		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			call := atomic.AddInt32(&calls, 1)
-			if call == 1 {
-				return nil, io.ErrUnexpectedEOF
-			}
+func TestCancellationBeforeReadyAndMidTransfer(t *testing.T) {
+	t.Run("before ready", func(t *testing.T) {
+		seen := make(chan struct{}, 8)
+		c := acServer(t, acMux(func(w http.ResponseWriter, r *http.Request) { seen <- struct{}{}; <-r.Context().Done() }, nil, nil))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		o := acOpts(TestModeDownloadOnly)
+		done := make(chan error, 1)
+		go func() { _, _, err := runTransfers(ctx, c, o, true, false); done <- err }()
+		acWait(t, seen) // request reached server; no first byte produced (not ready)
+		cancel()
+		if err := acWait(t, done); err == nil {
+			t.Fatal("cancel before ready returned nil error")
+		}
+	})
+	for _, dir := range []string{"read", "write"} {
+		t.Run("mid real "+dir, func(t *testing.T) {
+			ch := make(chan struct{}, 1)
+			c := acServer(t, acMux(acStreamDown, acHealthyUp, nil))
+			inner := c.Transport
+			c.Transport = acRT(func(req *http.Request) (*http.Response, error) {
+				if dir == "write" && req.Method == http.MethodPost && req.Body != nil {
+					req.Body = &acRC{ReadCloser: req.Body, ch: ch}
+				}
+				resp, err := inner.RoundTrip(req)
+				if err == nil && dir == "read" && strings.Contains(req.URL.Path, "__down") {
+					resp.Body = &acRC{ReadCloser: resp.Body, ch: ch}
+				}
+				return resp, err
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := runTransfers(ctx, c, acOpts(TestModeDefault), dir == "read", dir == "write")
+				done <- err
+			}()
+			acWait(t, ch) // real bytes observed crossing client body Read boundary
 			cancel()
-			req.Body.Close()
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(bytes.NewReader(nil)),
-				Header:     make(http.Header),
-				Request:    req,
-			}, nil
-		}),
-	}
-
-	uploadWorker(ctx, recorder, client, true, nil)
-
-	if got, want := atomic.LoadInt32(&calls), int32(2); got != want {
-		t.Fatalf("request count mismatch: got %d want %d", got, want)
+			if err := acWait(t, done); err == nil {
+				t.Fatalf("finite cancel mid-%s returned nil error", dir)
+			}
+		})
 	}
 }
 
-func TestUploadWorkerRetriesHTTPFailuresInContinuousMode(t *testing.T) {
-	recorder := newThroughputRecorder(time.Now(), 0, 0)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	var calls int32
-	client := &http.Client{
-		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			call := atomic.AddInt32(&calls, 1)
-			req.Body.Close()
-			if call == 1 {
-				return &http.Response{
-					StatusCode: http.StatusTooManyRequests,
-					Body:       io.NopCloser(bytes.NewReader(nil)),
-					Header:     make(http.Header),
-					Request:    req,
-				}, nil
-			}
-
-			cancel()
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(bytes.NewReader(nil)),
-				Header:     make(http.Header),
-				Request:    req,
-			}, nil
-		}),
+func TestMeasurementWindow(t *testing.T) {
+	cases := []struct {
+		name      string
+		overhead  time.Duration
+		remaining time.Duration
+		want      time.Duration
+	}{
+		{"down zero overhead full budget", 0, speedTestHardTimeout, 8 * time.Second},
+		{"down zero overhead with 22s left", 0, 22 * time.Second, 8 * time.Second},
+		{"100ms overhead with 22s left", 100 * time.Millisecond, 22 * time.Second, 8 * time.Second},
+		{"100ms overhead full budget", 100 * time.Millisecond, speedTestHardTimeout, 8 * time.Second},
+		{"1s overhead with 22s left gives 13s", time.Second, 22 * time.Second, 13 * time.Second},
+		{"1s overhead with full budget gives 15s maximum", time.Second, speedTestHardTimeout, 15 * time.Second},
+		{"4s hint clamped to 1s full budget", 4 * time.Second, speedTestHardTimeout, 15 * time.Second},
+		{"4s hint clamped to 1s with 22s left", 4 * time.Second, 22 * time.Second, 13 * time.Second},
+		{"too little remaining keeps 8s", time.Second, 12 * time.Second, 8 * time.Second},
+		{"remaining below reserve still keeps 8s", time.Second, 5 * time.Second, 8 * time.Second},
 	}
-
-	uploadWorker(ctx, recorder, client, true, nil)
-
-	if got, want := atomic.LoadInt32(&calls), int32(2); got != want {
-		t.Fatalf("request count mismatch: got %d want %d", got, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := measurementWindow(tc.overhead, tc.remaining); got != tc.want {
+				t.Fatalf("measurementWindow(%v, %v) = %v, want %v", tc.overhead, tc.remaining, got, tc.want)
+			}
+		})
 	}
 }

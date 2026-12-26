@@ -1,6 +1,7 @@
 package client
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -119,7 +120,7 @@ func TestBuildOriginDialTarget(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			target, err := buildOriginDialTarget(tt.originIP, tt.localAddr, tt.ipv4Only, tt.ipv6Only)
+			target, err := buildOriginDialTarget(tt.originIP, tt.localAddr, tt.ipv4Only, tt.ipv6Only, false)
 			if tt.wantErr != "" {
 				if err == nil {
 					t.Fatalf("expected error containing %q, got nil", tt.wantErr)
@@ -384,6 +385,87 @@ func TestNewHTTPClientConfiguresSeparateHTTPSProxyTLS(t *testing.T) {
 	}
 	if got, want := browserTransport.Transport.TLSClientConfig.ServerName, "speed.cloudflare.com"; got != want {
 		t.Fatalf("origin TLS server name mismatch: got %q want %q", got, want)
+	}
+}
+
+func TestSameHostRedirectPolicyBlocksCrossHostAndScheme(t *testing.T) {
+	via := []*http.Request{mustNewRequest(t, "https://speed.cloudflare.com/cdn-cgi/trace")}
+
+	if err := sameHostRedirectPolicy(mustNewRequest(t, "https://speed.cloudflare.com/cdn-cgi/trace2"), via); err != nil {
+		t.Fatalf("same-host same-scheme redirect rejected: %v", err)
+	}
+	for _, target := range []string{
+		"https://example.com/cdn-cgi/trace",
+		"http://speed.cloudflare.com/cdn-cgi/trace",
+		"https://speed.cloudflare.com:8443/cdn-cgi/trace",
+	} {
+		err := sameHostRedirectPolicy(mustNewRequest(t, target), via)
+		if !errors.Is(err, http.ErrUseLastResponse) {
+			t.Fatalf("redirect to %s: got error %v, want http.ErrUseLastResponse", target, err)
+		}
+	}
+
+	httpVia := []*http.Request{mustNewRequest(t, "http://speed.cloudflare.com/")}
+	if err := sameHostRedirectPolicy(mustNewRequest(t, "https://speed.cloudflare.com/"), httpVia); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("scheme upgrade redirect: got error %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+func mustNewRequest(t *testing.T, rawURL string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest(%q): %v", rawURL, err)
+	}
+	return req
+}
+
+func TestNewHTTPClientDirectOriginUsesNativeTLS(t *testing.T) {
+	type seenRequest struct {
+		sni   string
+		proto int
+	}
+	seen := make(chan seenRequest, 4)
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- seenRequest{sni: r.TLS.ServerName, proto: r.ProtoMajor}
+		w.WriteHeader(http.StatusOK)
+	}))
+	origin.EnableHTTP2 = true
+	origin.StartTLS()
+	t.Cleanup(origin.Close)
+
+	_, port, err := net.SplitHostPort(origin.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split origin address: %v", err)
+	}
+
+	httpClient, err := NewHTTPClient(false, false, "", true, "127.0.0.1", "")
+	if err != nil {
+		t.Fatalf("NewHTTPClient: %v", err)
+	}
+	bt, ok := httpClient.Transport.(*BrowserTransport)
+	if !ok {
+		t.Fatalf("unexpected transport type: %T", httpClient.Transport)
+	}
+	if bt.Transport.DialTLSContext != nil {
+		t.Fatal("direct origin client must not install a custom DialTLSContext")
+	}
+	if bt.RewriteOrigin {
+		t.Fatal("direct origin client must not rewrite request URLs")
+	}
+	bt.Transport.Proxy = nil
+	defer httpClient.CloseIdleConnections()
+
+	url := "https://speed.cloudflare.com:" + port + "/cdn-cgi/trace"
+	resp, err := httpClient.Get(url)
+	if err != nil {
+		t.Fatalf("direct origin request: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	if got := <-seen; got.sni != "speed.cloudflare.com" || got.proto != 2 {
+		t.Fatalf("expected original SNI and HTTP/2 on base client, got %+v", got)
 	}
 }
 

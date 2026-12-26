@@ -1,5 +1,7 @@
 package data
 
+import "time"
+
 type Location struct {
 	IATA   string  `json:"iata"`
 	City   string  `json:"city"`
@@ -29,20 +31,29 @@ type Server struct {
 }
 
 type Stats struct {
-	Value  float64 `json:"value_ms"`
-	Jitter float64 `json:"jitter_ms"`
-	Min    float64 `json:"min_ms"`
-	Max    float64 `json:"max_ms"`
+	Value   float64  `json:"value_ms"`
+	Jitter  float64  `json:"jitter_ms"`
+	Min     float64  `json:"min_ms"`
+	Max     float64  `json:"max_ms"`
+	Method  string   `json:"method,omitempty"`
+	Samples int      `json:"samples,omitempty"`
+	Failed  int      `json:"failed,omitempty"`
+	DeltaMS *float64 `json:"delta_ms,omitempty"`
 }
 
 type Speed struct {
-	Mbps   float64 `json:"mbps"`
-	DataMB float64 `json:"data_mb"`
-}
-
-type LatencyResult struct {
-	Avg    float64
-	Jitter float64
-	Min    float64
-	Max    float64
+	Mbps          float64   `json:"mbps"`
+	DataMB        float64   `json:"data_mb"`
+	Start         time.Time `json:"-"`
+	End           time.Time `json:"-"`
+	DurationMS    float64   `json:"duration_ms,omitempty"`
+	MeasuredBytes int64     `json:"measured_bytes,omitempty"`
+	Quality       string    `json:"quality,omitempty"` // ok, partial, interrupted, unstable, limited, insufficient
+	Warnings      []string  `json:"warnings,omitempty"`
+	LoadedLatency *Stats    `json:"loaded_latency,omitempty"`
+	Samples       int       `json:"samples,omitempty"`
+	CV            float64   `json:"cv,omitempty"`
+	Failures      int       `json:"failures,omitempty"`
+	Retries       int       `json:"retries,omitempty"`
+	CPUCores      float64   `json:"cpu_cores,omitempty"` // average CPU cores consumed per wall second
 }
