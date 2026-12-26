@@ -23,6 +23,12 @@ const unstableCV = 0.25
 
 var httpStatusRe = regexp.MustCompile(`HTTP status ([0-9]{3})\b`)
 
+var (
+	errUploadWarmTimeout     = errors.New("upload warm-up timed out")
+	errDownloadIdle          = errors.New("download timed out waiting for data")
+	errUploadResponseTimeout = errors.New("upload timed out waiting for final responses; unfinished requests excluded")
+)
+
 // rateStats holds constant-space weighted mean and variance of rates.
 type rateStats struct {
 	w, wr, wr2 float64
@@ -42,6 +48,9 @@ func (s *rateStats) cv() float64 {
 func describeError(err error) string {
 	if err == nil {
 		return "request failed"
+	}
+	if err == errUploadWarmTimeout || err == errUploadResponseTimeout || err == errDownloadIdle {
+		return err.Error()
 	}
 	if m := httpStatusRe.FindStringSubmatch(err.Error()); m != nil {
 		if code, convErr := strconv.Atoi(m[1]); convErr == nil {
@@ -84,6 +93,7 @@ func describeError(err error) string {
 type meter struct {
 	workers, popChanges, retries, fails                    int
 	limiter                                                *bandwidthLimiter
+	downloads                                              []downloadStream
 	first                                                  chan struct{}
 	total, confirmed                                       atomic.Int64
 	ramping                                                atomic.Bool
@@ -124,9 +134,12 @@ func (m *meter) accepted(n int64, duration time.Duration) {
 	}
 }
 
-func (m *meter) failure(err error) {
+func (m *meter) failure(worker int, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.downloads != nil {
+		m.downloads[worker].failed = true
+	}
 	m.fails++
 	m.lastFailErr = describeError(err)
 }
@@ -158,10 +171,30 @@ func (m *meter) response(header http.Header) {
 	m.popLast = pop
 }
 
+// In continuous mode, progress on one socket must not mask indefinitely
+// blocked reads on other sockets. Cancel only the GET, not the worker:
+// the normal retry policy still applies.
+func (m *meter) cancelIdleDownloads(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.downloads {
+		s := &m.downloads[i]
+		if s.active.Swap(false) || s.pending.Load() > 0 {
+			s.lastAt = now
+		} else if s.cancel != nil && now.Sub(s.lastAt) >= downloadIdleTimeout {
+			s.cancel(errDownloadIdle)
+			s.cancel = nil
+		}
+	}
+}
+
 func (m *meter) begin(t time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.start, m.lastSampleT = t, t
+	for i := range m.downloads {
+		m.downloads[i].active.Store(false)
+	}
 	m.startTotal, m.startConfirmed = m.total.Load(), m.confirmed.Load()
 	m.lastSampleTotal = m.startTotal
 	m.down, m.up = rateStats{}, rateStats{}
@@ -207,12 +240,24 @@ func (m *meter) result(end time.Time, interrupted bool) (data.Speed, error) {
 	res.DurationMS = elapsed.Seconds() * 1000
 	res.Mbps = float64(measured) * 8 / (elapsed.Seconds() * 1e6)
 	retries, fails := m.retries, m.fails
-	res.Retries, res.Failures = retries, fails
+	missing := 0
+	for i := range m.downloads {
+		s := &m.downloads[i]
+		if pending := s.pending.Load(); pending > 0 {
+			res.DataMB += float64(pending) / 1e6
+		} else if !interrupted && !s.failed && !s.active.Load() {
+			missing++
+		}
+	}
+	res.Retries, res.Failures = retries, fails+missing
 	if m.workers > 0 && fails >= m.workers {
 		return res, fmt.Errorf("no successful workers (%d of %d failed)", fails, m.workers)
 	}
 	if measured <= 0 {
 		return res, fmt.Errorf("no measured data in window")
+	}
+	if missing > 0 && res.Failures == m.workers {
+		return res, errors.New("all download workers failed or stalled during measurement")
 	}
 	if m.upload {
 		res.Samples, res.CV = m.up.n, m.up.cv()
@@ -250,6 +295,9 @@ func (m *meter) result(end time.Time, interrupted bool) (data.Speed, error) {
 	if fails > 0 {
 		add("%d worker failure(s) including warmup (last error: %s)", fails, m.lastFailErr)
 	}
+	if missing > 0 {
+		add("%d download worker(s) stalled: no data throughout the measurement window", missing)
+	}
 	if m.popChanges > 0 {
 		add("Cf-Ray PoP suffix changed %d time(s) (%s to %s); different edge locations may serve requests", m.popChanges, m.popFirst, m.popLast)
 	}
@@ -260,7 +308,7 @@ func (m *meter) result(end time.Time, interrupted bool) (data.Speed, error) {
 	case interrupted:
 		res.Quality = "interrupted"
 		add("measurement interrupted before planned end; metrics cover measured window only")
-	case fails > 0:
+	case res.Failures > 0:
 		res.Quality = "partial"
 	case m.upload && res.Samples < 2:
 		res.Quality = "insufficient"

@@ -317,6 +317,34 @@ func TestWorkerUploadRetriesStatusesAndEarly200(t *testing.T) {
 	}
 }
 
+func TestUploadRejectedResponsesNeverConfirmBytes(t *testing.T) {
+	for _, oversized := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		body := &workersTestCountBody{r: strings.NewReader("")}
+		c := &http.Client{Transport: workerRT(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			if err := workersTestConsumeBody(r); err != nil {
+				return nil, err
+			}
+			workersTestWrote(r)
+			resp := workersTestOKResp(r)
+			resp.Body = body
+			if oversized {
+				resp.ContentLength = uploadDrainMax + 1
+			} else {
+				cancel() // 200 racing request cancellation
+			}
+			return resp, nil
+		})}
+		m := workersTestMeter()
+		res := doUpload(ctx, c, m, 128)
+		cancel()
+		if res.err == nil || m.confirmed.Load() != 0 || oversized && body.n != 0 || !oversized && !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("oversized=%v read=%d confirmed=%d err=%v", oversized, body.n, m.confirmed.Load(), res.err)
+		}
+	}
+}
+
 func TestWorkerUploadTimeoutAndRealHTTP(t *testing.T) {
 	for _, continuous := range []bool{false, true} {
 		var active atomic.Int32
@@ -422,7 +450,7 @@ func TestWorkerDownloadStatusesShortAndCancel(t *testing.T) {
 			rt := workerRT(func(r *http.Request) (*http.Response, error) { calls.Add(1); return tc.rt(r) })
 			m := newMeter(1, 0)
 			start := time.Now()
-			err := downloadWorker(ctx, &http.Client{Transport: rt}, m, tc.continuous)
+			err := new(downloadStream).run(ctx, &http.Client{Transport: rt}, m, tc.continuous)
 			elapsed := time.Since(start)
 			if err == nil || calls.Load() != tc.wantCalls {
 				t.Fatalf("err=%v calls=%d, want err and calls=%d", err, calls.Load(), tc.wantCalls)
@@ -449,7 +477,7 @@ func TestWorkerDownloadStatusesShortAndCancel(t *testing.T) {
 	rt := workerRT(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/octet-stream"}}, ContentLength: -1, Body: body}, nil
 	})
-	if err := downloadWorker(ctx, &http.Client{Transport: rt}, m, true); !errors.Is(err, context.Canceled) || m.total.Load() == 0 {
+	if err := new(downloadStream).run(ctx, &http.Client{Transport: rt}, m, true); !errors.Is(err, context.Canceled) || m.total.Load() == 0 {
 		t.Fatalf("expected cancellation after bytes, err=%v total=%d", err, m.total.Load())
 	}
 	select {

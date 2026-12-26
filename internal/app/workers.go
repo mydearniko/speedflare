@@ -161,9 +161,33 @@ func workersExitErr(ctx context.Context, err error) error {
 	return err
 }
 
-func downloadOnce(ctx context.Context, c *http.Client, m *meter, buf []byte) (retryAfter string, retryable bool, err error) {
-	reqCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+const downloadIdleTimeout = 20 * time.Second
+
+type downloadStream struct {
+	active  atomic.Bool  // delivered since the start of the window or last watchdog tick
+	pending atomic.Int32 // read from the socket but still waiting for the limiter
+	// Protected by the meter mutex.
+	failed bool
+	lastAt time.Time
+	cancel context.CancelCauseFunc
+}
+
+func (s *downloadStream) downloadOnce(ctx context.Context, c *http.Client, m *meter, buf []byte, continuous bool) (retryAfter string, retryable bool, err error) {
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	if continuous {
+		m.mu.Lock()
+		s.cancel, s.lastAt = cancel, time.Now()
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			s.cancel = nil
+			m.mu.Unlock()
+			if context.Cause(reqCtx) == errDownloadIdle {
+				retryable, err = true, errDownloadIdle
+			}
+		}()
+	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("%s?bytes=%d", downloadBaseURL, downloadRequestBytes), nil)
 	if err != nil {
 		return "", false, err
@@ -174,7 +198,7 @@ func downloadOnce(ctx context.Context, c *http.Client, m *meter, buf []byte) (re
 		return "", ctx.Err() == nil, workersExitErr(ctx, err)
 	}
 	defer func() {
-		cancel() // unblock Close without draining an unread or hanging response body
+		cancel(nil) // unblock Close without draining an unread or hanging response body
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode != http.StatusOK {
@@ -191,10 +215,20 @@ func downloadOnce(ctx context.Context, c *http.Client, m *meter, buf []byte) (re
 	for {
 		n, rerr := resp.Body.Read(buf[:m.limiter.chunk(len(buf))])
 		if n > 0 {
-			m.received(n)
-			if werr := m.limiter.wait(ctx, n); werr != nil {
-				return "", false, workersExitErr(ctx, werr)
+			if got+int64(n) > downloadRequestBytes {
+				return "", false, fmt.Errorf("download body exceeds %d bytes", downloadRequestBytes)
 			}
+			if m.limiter != nil {
+				s.pending.Store(int32(n))
+				if werr := m.limiter.wait(reqCtx, n); werr != nil {
+					return "", false, workersExitErr(ctx, werr)
+				}
+				s.pending.Store(0)
+			}
+			if !s.active.Load() {
+				s.active.Store(true)
+			}
+			m.received(n)
 			got += int64(n)
 		}
 		if rerr != nil {
@@ -209,11 +243,11 @@ func downloadOnce(ctx context.Context, c *http.Client, m *meter, buf []byte) (re
 	}
 }
 
-func downloadWorker(ctx context.Context, c *http.Client, m *meter, continuous bool) error {
+func (s *downloadStream) run(ctx context.Context, c *http.Client, m *meter, continuous bool) error {
 	buf := make([]byte, 32*1024)
 	retries := 0
 	for ctx.Err() == nil {
-		ra, retryable, err := downloadOnce(ctx, c, m, buf)
+		ra, retryable, err := s.downloadOnce(ctx, c, m, buf, continuous)
 		if err == nil {
 			retries = 0
 			continue
@@ -293,6 +327,9 @@ func doUpload(ctx context.Context, c *http.Client, m *meter, size int64) uploadR
 	if isHTMLResponse(resp.Header) {
 		return uploadResult{err: fmt.Errorf("upload rejected html response (Content-Type %q)", resp.Header.Get("Content-Type"))}
 	}
+	if resp.ContentLength > uploadDrainMax {
+		return uploadResult{err: fmt.Errorf("upload response exceeds %d bytes", uploadDrainMax)}
+	}
 	n, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, uploadDrainMax+1))
 	elapsed := time.Since(start)
 	if drainErr != nil {
@@ -308,6 +345,9 @@ func doUpload(ctx context.Context, c *http.Client, m *meter, size int64) uploadR
 	bodyClosed = true
 	if closeErr != nil {
 		return uploadResult{retryable: ctx.Err() == nil, err: fmt.Errorf("upload response close: %w", closeErr)}
+	}
+	if err := reqCtx.Err(); err != nil {
+		return uploadResult{retryable: ctx.Err() == nil, err: err}
 	}
 	m.response(resp.Header)
 	m.accepted(size, elapsed)

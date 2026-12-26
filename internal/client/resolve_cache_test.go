@@ -25,9 +25,9 @@ func TestResolveCacheSharesConcurrentLookups(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ips, err := cache.lookup(context.Background(), "host", resolve)
-			if err != nil || len(ips) != 1 || !ips[0].Equal(net.ParseIP("192.0.2.1")) {
-				t.Errorf("lookup = %v, %v", ips, err)
+			entry, err := cache.lookup(context.Background(), "host", resolve)
+			if err != nil || len(entry.ips) != 1 || !entry.ips[0].Equal(net.ParseIP("192.0.2.1")) {
+				t.Errorf("lookup = %v, %v", entry, err)
 			}
 		}()
 	}
@@ -56,12 +56,18 @@ func TestResolveCacheRetriesAfterFailureAndInvalidate(t *testing.T) {
 	if _, err := cache.lookup(context.Background(), "host", resolve); err == nil {
 		t.Fatal("expected first lookup to fail")
 	}
-	if _, err := cache.lookup(context.Background(), "host", resolve); err != nil {
+	old, err := cache.lookup(context.Background(), "host", resolve)
+	if err != nil {
 		t.Fatalf("failure was cached: %v", err)
 	}
-	cache.invalidate("host")
+	cache.invalidate("host", old)
 	if _, err := cache.lookup(context.Background(), "host", resolve); err != nil {
 		t.Fatalf("lookup after invalidate failed: %v", err)
+	}
+	// A second worker still dialing the old addresses finishes much later.
+	cache.invalidate("host", old)
+	if _, err := cache.lookup(context.Background(), "host", resolve); err != nil {
+		t.Fatalf("lookup after stale dial failure: %v", err)
 	}
 	if got := calls.Load(); got != 3 {
 		t.Fatalf("resolve calls = %d, want 3", got)
@@ -71,16 +77,24 @@ func TestResolveCacheRetriesAfterFailureAndInvalidate(t *testing.T) {
 func TestResolveCacheCallerCancelDoesNotAbortSharedLookup(t *testing.T) {
 	var cache resolveCache
 	release := make(chan struct{})
+	started := make(chan struct{})
 	resolveErr := make(chan error, 1)
 	resolve := func(ctx context.Context) ([]net.IP, error) {
+		close(started)
 		<-release
 		resolveErr <- ctx.Err()
 		return []net.IP{net.ParseIP("192.0.2.3")}, nil
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	caller := make(chan error, 1)
+	go func() {
+		_, err := cache.lookup(ctx, "host", resolve)
+		caller <- err
+	}()
+	<-started
 	cancel()
-	if _, err := cache.lookup(ctx, "host", resolve); !errors.Is(err, context.Canceled) {
+	if err := <-caller; !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled caller err = %v, want context.Canceled", err)
 	}
 

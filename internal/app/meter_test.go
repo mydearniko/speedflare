@@ -96,14 +96,14 @@ func TestMeterNoFallbackFailedAndShortWindow(t *testing.T) {
 	g.upload = true
 	g.begin(meterT0)
 	g.offered(20_000_000)
-	g.failure(errors.New("connection reset"))
+	g.failure(0, errors.New("connection reset"))
 	if _, err := g.result(meterT0.Add(2*time.Second), false); err == nil {
 		t.Fatal("generated-only and all workers failed must error")
 	}
 	p := newMeter(2, 0)
 	p.begin(meterT0)
 	p.received(25_000_000)
-	p.failure(errors.New("upload HTTP status 503"))
+	p.failure(0, errors.New("upload HTTP status 503"))
 	p.retry(errors.New("download HTTP status 429"))
 	s, err := p.result(meterT0.Add(2*time.Second), false)
 	if err != nil || s.Quality != "partial" || s.Failures != 1 || s.Retries != 1 || math.Abs(s.Mbps-100) > 1e-9 {
@@ -116,7 +116,7 @@ func TestMeterNoFallbackFailedAndShortWindow(t *testing.T) {
 
 func TestMeterWarmFailuresSafeWarningsAndSparseUpload(t *testing.T) {
 	m := newMeter(2, 50)
-	m.failure(errors.New("dial tcp 10.20.30.40:8443: connect: connection refused key=secret-token"))
+	m.failure(0, errors.New("dial tcp 10.20.30.40:8443: connect: connection refused key=secret-token"))
 	m.retry(errors.New("download HTTP status 429"))
 	m.begin(meterT0)
 	m.received(25_000_000)
@@ -135,8 +135,8 @@ func TestMeterWarmFailuresSafeWarningsAndSparseUpload(t *testing.T) {
 	mAllFail := newMeter(2, 0)
 	mAllFail.begin(meterT0)
 	mAllFail.received(10_000_000)
-	mAllFail.failure(io.EOF)
-	mAllFail.failure(errors.New("read tcp 172.16.5.5:443: i/o timeout"))
+	mAllFail.failure(0, io.EOF)
+	mAllFail.failure(1, errors.New("read tcp 172.16.5.5:443: i/o timeout"))
 	if s, err := mAllFail.result(meterT0.Add(2*time.Second), false); err == nil || s.Failures != 2 {
 		t.Fatalf("all workers failed after traffic must error: %+v err=%v", s, err)
 	}
@@ -145,7 +145,7 @@ func TestMeterWarmFailuresSafeWarningsAndSparseUpload(t *testing.T) {
 	m2.begin(meterT0)
 	m2.received(10_000_000)
 	m2.retry(io.EOF)
-	m2.failure(errors.New("read tcp 172.16.5.5:443: i/o timeout"))
+	m2.failure(1, errors.New("read tcp 172.16.5.5:443: i/o timeout"))
 	s2, err := m2.result(meterT0.Add(2*time.Second), true)
 	if err != nil || s2.Quality != "interrupted" || s2.Retries != 1 || s2.Failures != 1 {
 		t.Fatalf("interrupted must take priority over partial: %+v err=%v", s2, err)

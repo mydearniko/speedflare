@@ -105,11 +105,14 @@ type resolveEntry struct {
 	expires time.Time
 }
 
-// lookup returns cached IPs for key, or runs resolve once for all concurrent
+// lookup returns the current entry for key, or runs resolve once for all concurrent
 // callers. The shared resolution is detached from any single caller's
 // cancellation; each caller still stops waiting when its own ctx ends.
 // Failures are not cached.
-func (c *resolveCache) lookup(ctx context.Context, key string, resolve func(context.Context) ([]net.IP, error)) ([]net.IP, error) {
+func (c *resolveCache) lookup(ctx context.Context, key string, resolve func(context.Context) ([]net.IP, error)) (*resolveEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
 	entry, ok := c.entries[key]
 	if ok {
@@ -145,22 +148,23 @@ func (c *resolveCache) lookup(ctx context.Context, key string, resolve func(cont
 
 	select {
 	case <-entry.done:
-		return entry.ips, entry.err
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if entry.err != nil {
+			return nil, entry.err
+		}
+		return entry, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
-// invalidate drops key so the next dial resolves again, e.g. after every
-// cached address failed to connect.
-func (c *resolveCache) invalidate(key string) {
+// A late dial failure must not evict a newer result fetched by another worker.
+func (c *resolveCache) invalidate(key string, failed *resolveEntry) {
 	c.mu.Lock()
-	if entry, ok := c.entries[key]; ok {
-		select {
-		case <-entry.done:
-			delete(c.entries, key)
-		default:
-		}
+	if c.entries[key] == failed {
+		delete(c.entries, key)
 	}
 	c.mu.Unlock()
 }
@@ -686,18 +690,18 @@ func NewHTTPClient(ipv4OnlyFlag, ipv6OnlyFlag bool, interfaceOrIP string, insecu
 			}
 
 			cacheKey := fmt.Sprintf("%s|%t|%t|%t", strings.ToLower(host), currentIpv4Only, currentIpv6Only, isProxyDial)
-			resolvedIPs, resolveErr := dnsCache.lookup(ctx, cacheKey, func(ctx context.Context) ([]net.IP, error) {
+			entry, resolveErr := dnsCache.lookup(ctx, cacheKey, func(ctx context.Context) ([]net.IP, error) {
 				return resolveHost(ctx, host, currentIpv4Only, currentIpv6Only, insecureSkipVerify, tlsClientConfig.RootCAs, localAddrs, isProxyDial)
 			})
 			if resolveErr != nil {
 				return nil, fmt.Errorf("DNS resolution failed for %s: %w", host, resolveErr)
 			}
-			if len(resolvedIPs) == 0 {
+			if len(entry.ips) == 0 {
 				return nil, fmt.Errorf("DNS resolution failed: no usable IPs returned for %s", host)
 			}
 
 			var firstDialErr error
-			for _, ip := range resolvedIPs {
+			for _, ip := range entry.ips {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
@@ -728,9 +732,10 @@ func NewHTTPClient(ipv4OnlyFlag, ipv6OnlyFlag bool, interfaceOrIP string, insecu
 				}
 			}
 
-			if ctx.Err() == nil {
-				dnsCache.invalidate(cacheKey)
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
+			dnsCache.invalidate(cacheKey, entry)
 			return nil, fmt.Errorf("connection failed to all resolved IPs for %s:%s (first error: %v)", host, port, firstDialErr)
 		},
 		MaxIdleConns:          100,
@@ -1009,9 +1014,9 @@ func answerIPs(msg *dns.Msg, qtype uint16, allowLoopback bool) []net.IP {
 }
 
 // raceDNSServers queries all candidate servers concurrently for one query type
-// and returns on the first authoritative NOERROR answer, canceling the losers.
+// and returns on the first usable address, not the first empty NOERROR answer.
 // The result channel is buffered so canceled losers never block on exit.
-func raceDNSServers(ctx context.Context, count int, query func(context.Context, int) ([]net.IP, bool, error)) ([]net.IP, error) {
+func raceDNSServers(ctx context.Context, count int, query func(context.Context, int) ([]net.IP, error)) ([]net.IP, error) {
 	if count == 0 {
 		return nil, errors.New("no reachable DNS servers")
 	}
@@ -1020,14 +1025,13 @@ func raceDNSServers(ctx context.Context, count int, query func(context.Context, 
 
 	type result struct {
 		ips []net.IP
-		ok  bool
 		err error
 	}
 	ch := make(chan result, count)
 	for i := range count {
 		go func(i int) {
-			ips, ok, err := query(ctx, i)
-			ch <- result{ips: ips, ok: ok, err: err}
+			ips, err := query(ctx, i)
+			ch <- result{ips: ips, err: err}
 		}(i)
 	}
 
@@ -1037,8 +1041,10 @@ func raceDNSServers(ctx context.Context, count int, query func(context.Context, 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case r := <-ch:
-			if r.err == nil && r.ok {
-				cancel()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if r.err == nil && len(r.ips) > 0 {
 				return r.ips, nil
 			}
 			if r.err != nil {
@@ -1188,7 +1194,7 @@ func resolveWithDoH(ctx context.Context, host string, ipv4Only, ipv6Only bool, i
 		b64 := base64.RawURLEncoding.EncodeToString(msg)
 		queryID := m.Id
 
-		return raceDNSServers(qctx, len(servers), func(sctx context.Context, idx int) ([]net.IP, bool, error) {
+		return raceDNSServers(qctx, len(servers), func(sctx context.Context, idx int) ([]net.IP, error) {
 			server := servers[idx]
 			serverNetwork := "tcp4"
 			if !server.isV4 {
@@ -1196,7 +1202,7 @@ func resolveWithDoH(ctx context.Context, host string, ipv4Only, ipv6Only bool, i
 			}
 			dialer, err := newSourceBoundDialer(local, server.address, "tcp", 4*time.Second)
 			if err != nil {
-				return nil, false, err
+				return nil, err
 			}
 			dohTransport := &http.Transport{
 				// DoH is a direct bootstrap resolver: never use HTTP(S)_PROXY.
@@ -1223,38 +1229,38 @@ func resolveWithDoH(ctx context.Context, host string, ipv4Only, ipv6Only bool, i
 
 			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://"+server.sni+"/dns-query?dns="+b64, nil)
 			if err != nil {
-				return nil, false, err
+				return nil, err
 			}
 			req.Header.Set("Accept", "application/dns-message")
 
 			resp, err := dohClient.Do(req)
 			if err != nil {
-				return nil, false, err
+				return nil, err
 			}
 			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
-				return nil, false, fmt.Errorf("DoH server returned status %d", resp.StatusCode)
+				return nil, fmt.Errorf("DoH server returned status %d", resp.StatusCode)
 			}
 
 			body, err := io.ReadAll(io.LimitReader(resp.Body, maxDoHResponseSize+1))
 			if err != nil {
-				return nil, false, err
+				return nil, err
 			}
 			if len(body) > maxDoHResponseSize {
-				return nil, false, errors.New("DoH response exceeds maximum DNS message size")
+				return nil, errors.New("DoH response exceeds maximum DNS message size")
 			}
 
 			response := new(dns.Msg)
 			if err := response.Unpack(body); err != nil {
-				return nil, false, err
+				return nil, err
 			}
 			if response.Id != queryID {
-				return nil, false, errors.New("DoH response ID mismatch")
+				return nil, errors.New("DoH response ID mismatch")
 			}
 			if response.Rcode != dns.RcodeSuccess {
-				return nil, false, fmt.Errorf("DoH response Rcode %d", response.Rcode)
+				return nil, fmt.Errorf("DoH response Rcode %d", response.Rcode)
 			}
-			return answerIPs(response, qtype, false), true, nil
+			return answerIPs(response, qtype, false), nil
 		})
 	})
 	if err != nil {
@@ -1302,7 +1308,7 @@ func resolveWithDirectDNS(ctx context.Context, host string, ipv4Only, ipv6Only b
 		m.RecursionDesired = true
 		m.SetEdns0(dns.DefaultMsgSize, false)
 
-		return raceDNSServers(qctx, len(servers), func(sctx context.Context, idx int) ([]net.IP, bool, error) {
+		return raceDNSServers(qctx, len(servers), func(sctx context.Context, idx int) ([]net.IP, error) {
 			server := servers[idx]
 			network := "udp4"
 			if !server.isV4 {
@@ -1310,7 +1316,7 @@ func resolveWithDirectDNS(ctx context.Context, host string, ipv4Only, ipv6Only b
 			}
 			dialer, err := newSourceBoundDialer(local, server.address, network, 2*time.Second)
 			if err != nil {
-				return nil, false, err
+				return nil, err
 			}
 			client := &dns.Client{
 				Net:     network,
@@ -1320,7 +1326,7 @@ func resolveWithDirectDNS(ctx context.Context, host string, ipv4Only, ipv6Only b
 			}
 			conn, err := client.DialContext(sctx, server.address)
 			if err != nil {
-				return nil, false, err
+				return nil, err
 			}
 			defer conn.Close()
 
@@ -1333,12 +1339,12 @@ func resolveWithDirectDNS(ctx context.Context, host string, ipv4Only, ipv6Only b
 
 			response, _, err := client.ExchangeWithConnContext(sctx, m.Copy(), conn)
 			if err != nil {
-				return nil, false, err
+				return nil, err
 			}
 			if response == nil || response.Rcode != dns.RcodeSuccess {
-				return nil, false, errors.New("direct DNS non-success response")
+				return nil, errors.New("direct DNS non-success response")
 			}
-			return answerIPs(response, qtype, false), true, nil
+			return answerIPs(response, qtype, false), nil
 		})
 	})
 	if err != nil {

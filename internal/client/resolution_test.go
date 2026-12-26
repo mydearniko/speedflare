@@ -29,6 +29,23 @@ func waitSig(t *testing.T, ch <-chan struct{}) {
 	}
 }
 
+func TestDNSRaceSkipsEmptyAnswers(t *testing.T) {
+	ips, err := raceDNSServers(t.Context(), 2, func(ctx context.Context, i int) ([]net.IP, error) {
+		if i == 0 {
+			return nil, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+			return []net.IP{net.ParseIP("192.0.2.1")}, nil
+		}
+	})
+	check(t, err == nil && hasIP(ips, "192.0.2.1"), "lost usable answer: %v, %v", ips, err)
+	_, err = raceDNSServers(t.Context(), 2, func(context.Context, int) ([]net.IP, error) { return nil, nil })
+	check(t, err != nil, "empty DNS answers reported success")
+}
+
 func TestCombineDNSFamilies(t *testing.T) {
 	types := []uint16{dns.TypeA, dns.TypeAAAA}
 	// Both answers present, AAAA delayed slightly so it arrives after A (within grace).

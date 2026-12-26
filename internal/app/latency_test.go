@@ -150,6 +150,25 @@ func TestMeasureLatencyTalliesFailuresAndErrorsWhenAllFail(t *testing.T) {
 	})
 }
 
+func TestLatencySkipsKnownBadResponseBodies(t *testing.T) {
+	for _, resp := range []*http.Response{
+		{StatusCode: 503},
+		{StatusCode: 200, ContentLength: latencyMaxBody + 1},
+		{StatusCode: 200, Header: http.Header{"Content-Type": {"application/xhtml+xml"}}},
+	} {
+		body := &workersTestCountBody{r: strings.NewReader("not a latency sample")}
+		resp.Body = body
+		c := &http.Client{Transport: latencyRTFunc(func(r *http.Request) (*http.Response, error) {
+			latencyTraceHooks(r)
+			return resp, nil
+		})}
+		st, err := measureLatency(t.Context(), c, 1)
+		if err == nil || st.Failed != 1 || body.n != 0 {
+			t.Fatalf("status=%d header=%v length=%d reads=%d stats=%+v err=%v", resp.StatusCode, resp.Header, resp.ContentLength, body.n, st, err)
+		}
+	}
+}
+
 func TestMeasureLatencyRejectsInvalidBodiesAndRedirects(t *testing.T) {
 	cases := []struct {
 		name  string

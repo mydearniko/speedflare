@@ -221,12 +221,12 @@ func TestShowLocationsErrorsPropagate(t *testing.T) {
 
 func TestPrintLatencyInfoIncludesMethodAndJSONSilent(t *testing.T) {
 	out, err := captureStdout(t, func() error {
-		return PrintLatencyInfo(data.Stats{Value: 12.34, Jitter: 1.5, Min: 10, Max: 14.5, Method: "HTTP GET trace"}, false)
+		return PrintLatencyInfo(data.Stats{Value: 12.34, Jitter: 1.5, Min: 10, Max: 14.5, Method: "HTTP GET trace", Samples: 7, Failed: 3}, false)
 	})
 	if err != nil {
 		t.Fatalf("PrintLatencyInfo: %v", err)
 	}
-	for _, want := range []string{"Latency:", "Jitter:", "ms", "12.34", "HTTP GET trace"} {
+	for _, want := range []string{"Latency:", "Jitter:", "ms", "12.34", "HTTP GET trace", "7 successful", "3 failed"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("latency output missing %q: %q", want, out)
 		}

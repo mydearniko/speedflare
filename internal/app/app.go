@@ -195,6 +195,9 @@ func RunSpeedTest(c *http.Client, opts RunOptions) (*data.TestResult, error) {
 		if l.DeltaMS != nil {
 			extra = fmt.Sprintf(", Delta: %+.2f ms", *l.DeltaMS)
 		}
+		if l.Failed > 0 {
+			extra += fmt.Sprintf(", %d failed probes", l.Failed)
+		}
 		if _, err := fmt.Printf("%s %s loaded latency: %.2f ms (Jitter: %.2f ms%s)\n", color.New(color.FgGreen).SprintFunc()("✓"), item.label, l.Value, l.Jitter, extra); err != nil {
 			return nil, err
 		}
@@ -202,23 +205,43 @@ func RunSpeedTest(c *http.Client, opts RunOptions) (*data.TestResult, error) {
 	return result, nil
 }
 
-type liveRate struct {
-	at    time.Time
-	total int64
+func formatAmount(value float64) string {
+	if value > 0 && value < 0.005 {
+		return "<0.01"
+	}
+	return fmt.Sprintf("%.2f", value)
 }
 
-func (r *liveRate) next(m *meter, now time.Time) float64 {
-	v, dt := m.total.Load(), now.Sub(r.at).Seconds()
-	delta := v - r.total
-	r.at, r.total = now, v
-	if dt <= 0 || delta <= 0 {
-		return 0
+// Render the same window and byte counters as the final result. Short tick
+// deltas are misleading for bursty reads and infrequent POST confirmations.
+func (d *direction) status(now time.Time) string {
+	select {
+	case <-d.gate: // publishes the measurement start, counter baseline and stop
+	default:
+		if !d.m.upload && d.m.total.Load() == 0 {
+			return "waiting for first byte..."
+		}
+		return "warming up..."
 	}
-	return float64(delta) * 8 / (dt * 1e6)
+	if !d.stop.IsZero() && !now.Before(d.stop) {
+		return "waiting for final responses..."
+	}
+	bytes := d.m.total.Load() - d.m.startTotal
+	if d.m.upload {
+		bytes = d.m.confirmed.Load() - d.m.startConfirmed
+	}
+	dt := now.Sub(d.m.start).Seconds()
+	if bytes == 0 || dt <= 0 {
+		if !d.m.upload {
+			return "waiting for data..."
+		}
+		return "waiting for first confirmation..."
+	}
+	return formatAmount(float64(bytes)*8/(dt*1e6)) + " Mbps (provisional)"
 }
 
 func printSpeedLine(name string, s data.Speed) error {
-	if _, err := fmt.Printf("\r\033[K%s %s: %.2f Mbps (Used: %.2f MB)\n", color.New(color.FgGreen).SprintFunc()("✓"), name, s.Mbps, s.DataMB); err != nil {
+	if _, err := fmt.Printf("\r\033[K%s %s: %s Mbps (Used: %s MB)\n", color.New(color.FgGreen).SprintFunc()("✓"), name, formatAmount(s.Mbps), formatAmount(s.DataMB)); err != nil {
 		return err
 	}
 	if s.Quality != "" && s.Quality != "ok" {
@@ -236,62 +259,45 @@ func printSpeedLine(name string, s data.Speed) error {
 
 type direction struct {
 	label       string
-	upload      bool
 	m           *meter
-	wg          sync.WaitGroup
 	measureDone chan struct{}
-	warmCh      chan time.Duration
+	gate        chan struct{}
+	stop        time.Time
 	firstFail   atomic.Pointer[string]
 	lastN       int64
 	lastAt      time.Time
 }
 
-// measurementWindow elongates a finite window past 8s only when the hard budget fits
-// ~3 upload cycles of target duration plus setup hint h (capped at 1s for scheduling
-// only) while reserving 2*target+h for an expected long POST tail. It never shrinks
-// below 8s, avoiding short false "success" windows; hardCtx still caps the deadline.
+// Reserve a long POST (twice the sizing target plus fixed overhead). Use the
+// same allowance for stragglers once a worker has actually finished normally.
+func uploadTailBudget(overhead time.Duration) time.Duration {
+	h := min(max(overhead, 0), time.Second)
+	return 2*uploadTarget(h) + h
+}
+
+// Aim for three upload cycles when the finite budget permits it.
 func measurementWindow(overhead, remaining time.Duration) time.Duration {
 	h := min(max(overhead, 0), time.Second)
 	target := uploadTarget(h)
-	return max(speedTestMeasure, min(3*(target+h), remaining-(2*target+h)))
+	return max(speedTestMeasure, min(3*(target+h), remaining-uploadTailBudget(h)))
 }
 
-func (d *direction) launch(workerCtx context.Context, c *http.Client, opts RunOptions, workers int, gate <-chan struct{}, stopAt *time.Time) {
-	if d.upload {
-		d.warmCh = make(chan time.Duration, workers)
-	}
+func (d *direction) launch(ctx context.Context, run func(int) error) {
+	var wg sync.WaitGroup
 	d.measureDone = make(chan struct{})
 	d.lastAt = time.Now()
-	for range workers {
-		d.wg.Add(1)
+	for i := range d.m.workers {
+		wg.Add(1)
 		go func() {
-			defer d.wg.Done()
-			var err error
-			if d.upload {
-				var plan uploadPlan
-				plan, err = warmUpload(workerCtx, c, d.m, opts.Continuous)
-				if err != nil {
-					plan.overhead = 0
-				}
-				d.warmCh <- plan.overhead
-				if err == nil {
-					select {
-					case <-gate:
-						err = uploadWorker(workerCtx, c, d.m, plan, *stopAt, opts.Continuous)
-					case <-workerCtx.Done():
-					}
-				}
-			} else {
-				err = downloadWorker(workerCtx, c, d.m, opts.Continuous)
-			}
-			if err != nil && workerCtx.Err() == nil {
-				d.m.failure(err)
+			defer wg.Done()
+			if err := run(i); err != nil && ctx.Err() == nil {
+				d.m.failure(i, err)
 				s := err.Error()
 				d.firstFail.CompareAndSwap(nil, &s)
 			}
 		}()
 	}
-	go func() { d.wg.Wait(); close(d.measureDone) }()
+	go func() { wg.Wait(); close(d.measureDone) }()
 }
 
 func (d *direction) failErr() error {
@@ -304,15 +310,16 @@ func (d *direction) failErr() error {
 
 func (d *direction) stalled(now time.Time) bool {
 	var v int64
-	if d.upload {
+	if d.m.upload {
 		v = d.m.confirmed.Load()
 	} else {
+		d.m.cancelIdleDownloads(now)
 		v = d.m.total.Load()
 	}
 	if v != d.lastN {
 		d.lastN, d.lastAt = v, now
 	}
-	return now.Sub(d.lastAt) > continuousWatchdog
+	return now.Sub(d.lastAt) >= continuousWatchdog
 }
 
 func runTransfers(ctx context.Context, base *http.Client, opts RunOptions, down, up bool) (dl, ul data.Speed, err error) {
@@ -349,52 +356,92 @@ func runTransfers(ctx context.Context, base *http.Client, opts RunOptions, down,
 	}()
 	var dm, um *direction
 	var dirs []*direction
+	gate := make(chan struct{})
 	if down {
-		dm = &direction{label: "Download", m: newMeter(workers, opts.DownloadLimitMbps)}
-		dm.m.upload = false
+		dm = &direction{label: "Download", gate: gate, m: newMeter(workers, opts.DownloadLimitMbps)}
+		dm.m.downloads = make([]downloadStream, workers)
 		dirs = append(dirs, dm)
 	}
 	if up {
-		um = &direction{label: "Upload", upload: true, m: newMeter(workers, opts.UploadLimitMbps)}
+		um = &direction{label: "Upload", gate: gate, m: newMeter(workers, opts.UploadLimitMbps)}
 		um.m.upload = true
 		dirs = append(dirs, um)
 	}
 
-	hardCtx := parent
-	var hardC <-chan struct{}
-	if !opts.Continuous {
-		var hardCancel context.CancelFunc
-		hardCtx, hardCancel = context.WithTimeout(parent, speedTestHardTimeout)
-		defer hardCancel()
-		hardC = hardCtx.Done()
-	}
-	workerCtx, workerCancel := context.WithCancel(hardCtx)
+	workerCtx, workerCancel := context.WithCancel(parent)
 	defer workerCancel()
+	var deadline time.Time
+	var startLimit <-chan time.Time
+	if !opts.Continuous {
+		deadline = time.Now().Add(speedTestHardTimeout)
+		if down {
+			startLimit = time.After(speedTestHardTimeout - speedTestMeasure)
+		}
+	}
+	if down {
+		dm.launch(workerCtx, func(i int) error {
+			return dm.m.downloads[i].run(workerCtx, c, dm.m, opts.Continuous)
+		})
+	}
 
-	gate := make(chan struct{})
-	var stopTime time.Time
-	for _, d := range dirs {
-		d.launch(workerCtx, c, opts, workers, gate, &stopTime)
+	var upWarmC <-chan uploadPlan
+	var warmLimit <-chan time.Time
+	var firstFinished <-chan struct{}
+	var stopWarm, stopUploads context.CancelFunc
+	if up {
+		var warmCtx context.Context
+		postCtx := workerCtx
+		if opts.Continuous {
+			warmCtx, stopWarm = context.WithCancel(workerCtx)
+		} else {
+			// A single stuck probe must leave time for a full measurement and
+			// its tail, even before we know the slowest worker's overhead.
+			warmCtx, stopWarm = context.WithDeadline(workerCtx, deadline.Add(-speedTestMeasure-uploadTailBudget(time.Second)))
+			postCtx, stopUploads = context.WithDeadline(workerCtx, deadline)
+			defer stopUploads()
+		}
+		defer stopWarm()
+		warm := make(chan uploadPlan, workers)
+		first := make(chan struct{})
+		var once sync.Once
+		upWarmC, firstFinished = warm, first
+		um.launch(workerCtx, func(int) error {
+			plan, err := warmUpload(warmCtx, c, um.m, opts.Continuous)
+			warm <- plan
+			if err != nil {
+				if warmCtx.Err() != nil {
+					return errUploadWarmTimeout
+				}
+				return err
+			}
+			select {
+			case <-workerCtx.Done():
+				return workerCtx.Err()
+			case <-gate:
+			}
+			err = uploadWorker(postCtx, c, um.m, plan, um.stop, opts.Continuous)
+			if err == nil {
+				once.Do(func() { close(first) })
+			} else if postCtx.Err() != nil {
+				return errUploadResponseTimeout
+			}
+			return err
+		})
 	}
 
 	progressDone, uiExited := make(chan struct{}), make(chan struct{})
-	now := time.Now()
-	dlRate, ulRate := &liveRate{at: now}, &liveRate{at: now}
 	go func() {
 		defer close(uiExited)
 		if down && up {
 			output.BidirectionalProgressReporter(progressDone, opts.JSONOutput, func() (string, string) {
 				t := time.Now()
-				return fmt.Sprintf("%.2f Mbps (provisional)", dlRate.next(dm.m, t)), fmt.Sprintf("%.2f Mbps (provisional)", ulRate.next(um.m, t))
+				return dm.status(t), um.status(t)
 			})
 			return
 		}
-		name, d, r := "Download:", dm, dlRate
-		if !down {
-			name, d, r = "Upload:", um, ulRate
-		}
-		output.ProgressReporter(name, progressDone, opts.JSONOutput, func() string {
-			return fmt.Sprintf("%.2f Mbps (provisional)", r.next(d.m, time.Now()))
+		d := dirs[0]
+		output.ProgressReporter(d.label+":", progressDone, opts.JSONOutput, func() string {
+			return d.status(time.Now())
 		})
 	}()
 
@@ -409,12 +456,11 @@ func runTransfers(ctx context.Context, base *http.Client, opts RunOptions, down,
 		firstCh = dm.m.first
 	}
 	var downDoneC, upDoneC <-chan struct{}
-	var upWarmC <-chan time.Duration
 	if down {
 		downDoneC = dm.measureDone
 	}
 	if up {
-		upDoneC, upWarmC = um.measureDone, um.warmCh
+		upDoneC = um.measureDone
 	}
 	var warmupC, stopC <-chan time.Time
 	var loadedCh chan *data.Stats
@@ -426,43 +472,65 @@ func runTransfers(ctx context.Context, base *http.Client, opts RunOptions, down,
 		select {
 		case <-parent.Done():
 			finished = true
-		case <-hardC:
-			finished = true
+		case <-startLimit:
+			runErr = fmt.Errorf("download warm-up timed out before the measurement window: %w", context.DeadlineExceeded)
 		case <-firstCh:
 			firstCh, warmupC = nil, time.After(speedTestWarmup)
 		case <-warmupC:
-			warmupC, downReady = nil, true
-		case h := <-upWarmC:
-			if h > maxOverhead {
-				maxOverhead = h
+			warmupC, startLimit, downReady = nil, nil, true
+		case plan := <-upWarmC:
+			warmLeft--
+			if plan.size > 0 {
+				maxOverhead = max(maxOverhead, plan.overhead)
+				// A ready stream is parked at the gate and cannot feed the
+				// watchdog while another stream retries a stalled probe.
+				if opts.Continuous && warmLeft > 0 && warmLimit == nil {
+					warmLimit = time.After(uploadTailBudget(time.Second))
+				}
 			}
-			if warmLeft--; warmLeft == 0 {
-				upWarmC, upReady = nil, true
+			if warmLeft == 0 {
+				upWarmC, warmLimit, upReady = nil, nil, true
+				if !downReady && !opts.Continuous {
+					// A late first download byte must leave room for the POSTs
+					// already calibrated for this shared window.
+					startLimit = time.After(time.Until(deadline) - speedTestMeasure - uploadTailBudget(maxOverhead))
+				}
 			}
+		case <-warmLimit:
+			warmLimit = nil
+			stopWarm()
 		case <-downDoneC:
 			downDoneC = nil
 			runErr = dm.failErr()
 		case <-upDoneC:
 			upDoneC = nil
-			if opts.Continuous || !started || time.Now().Before(stopTime) {
+			if opts.Continuous || !started || um.m.fails == workers {
 				runErr = um.failErr()
 			} else {
 				finished = true
 			}
+		case <-firstFinished:
+			// Don't cut off a slow single stream or a whole slow path. Once a
+			// worker has completed the window, bound the wait for its peers.
+			firstFinished = nil
+			stopC = time.After(uploadTailBudget(maxOverhead))
 		case <-stopC:
 			stopC = nil
-			if !up {
+			if up {
+				stopUploads()
+			} else {
 				finished = true
 			}
 		case <-ticker.C:
 			t := time.Now()
-			if started {
-				for _, d := range dirs {
-					d.m.sample(t)
-				}
+			if started && down {
+				dm.m.sample(t)
 			}
 			if opts.Continuous {
 				for _, d := range dirs {
+					if d == um && upReady && !started {
+						continue // upload is deliberately idle until download is ready
+					}
 					if d.stalled(t) {
 						runErr = fmt.Errorf("%s stalled: no progress for %s", strings.ToLower(d.label), continuousWatchdog)
 						break
@@ -477,6 +545,7 @@ func runTransfers(ctx context.Context, base *http.Client, opts RunOptions, down,
 			start := time.Now()
 			for _, d := range dirs {
 				d.m.begin(start)
+				d.lastAt = start
 			}
 			sampleInterval := time.Second
 			if down {
@@ -484,9 +553,11 @@ func runTransfers(ctx context.Context, base *http.Client, opts RunOptions, down,
 			}
 			ticker.Reset(sampleInterval)
 			if !opts.Continuous {
-				deadline, _ := hardCtx.Deadline()
-				stopTime = start.Add(measurementWindow(maxOverhead, deadline.Sub(start)))
-				stopC = time.After(time.Until(stopTime))
+				if up {
+					um.stop = start.Add(measurementWindow(maxOverhead, deadline.Sub(start)))
+				} else {
+					stopC = time.After(speedTestMeasure)
+				}
 			}
 			close(gate)
 			started = true
@@ -506,9 +577,6 @@ func runTransfers(ctx context.Context, base *http.Client, opts RunOptions, down,
 			interrupted = false
 			runErr = fmt.Errorf("interrupted: %w", context.Cause(parent))
 		}
-	} else if hardCtx.Err() != nil {
-		interrupted = false
-		runErr = fmt.Errorf("test stopped: %w", context.Cause(hardCtx))
 	}
 
 	end := time.Now()
@@ -547,11 +615,15 @@ func runTransfers(ctx context.Context, base *http.Client, opts RunOptions, down,
 	if resErr != nil {
 		return data.Speed{}, data.Speed{}, resErr
 	}
-	if down {
-		dl.LoadedLatency = loaded
-	}
-	if up {
-		ul.LoadedLatency = loaded
+	for _, d := range dirs {
+		s := &dl
+		if d.m.upload {
+			s = &ul
+		}
+		s.LoadedLatency = loaded
+		if loadedCancel != nil && loaded == nil {
+			s.Warnings = append(s.Warnings, "loaded latency unavailable: no successful probes during measurement")
+		}
 	}
 	if !opts.JSONOutput {
 		if down {

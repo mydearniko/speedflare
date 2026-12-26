@@ -40,6 +40,7 @@ type cliBackend struct {
 	proxyURL, tlsAddr                                                           string
 	traceCode, locCode, downCode, upCode, traceHits, downBytes, upBytes, upDone atomic.Int64
 	activeDown, maxActiveDown, firstDown, firstUp, bad                          atomic.Int64
+	stallDown, stallUp                                                          atomic.Bool
 }
 
 func must(t *testing.T, ok bool, format string, args ...any) {
@@ -68,7 +69,13 @@ func newCLIBackend(t *testing.T) *cliBackend {
 	ts.StartTLS()
 	ps := httptest.NewServer(http.HandlerFunc(b.serveConnect))
 	b.proxyURL, b.tlsAddr = ps.URL, ts.Listener.Addr().String()
-	t.Cleanup(func() { ps.Close(); ts.Close() })
+	t.Cleanup(func() {
+		ps.Close()
+		// The child has exited. Don't wait for a blocked TLS write or a
+		// deliberately stalled handler to notice the tunnel closing.
+		ts.CloseClientConnections()
+		ts.Close()
+	})
 	return b
 }
 
@@ -127,6 +134,10 @@ func (b *cliBackend) serveOrigin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *cliBackend) serveDown(w http.ResponseWriter, r *http.Request) {
+	if b.stallDown.CompareAndSwap(true, false) {
+		<-r.Context().Done()
+		return
+	}
 	if code := b.downCode.Load(); code != 0 {
 		writeStatus(w, code, "", "")
 		return
@@ -162,6 +173,11 @@ func (b *cliBackend) serveDown(w http.ResponseWriter, r *http.Request) {
 
 func (b *cliBackend) serveUp(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
+	if b.stallUp.CompareAndSwap(true, false) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-r.Context().Done()
+		return
+	}
 	if code := b.upCode.Load(); code != 0 {
 		_, _ = io.Copy(io.Discard, r.Body) // drain so early errors are not lost to TCP RST
 		writeStatus(w, code, "", "")
@@ -300,7 +316,26 @@ func runHuman(t *testing.T, b *cliBackend, args []string, want ...string) {
 	}
 }
 
+func TestCLIIntegrationStalledPeers(t *testing.T) {
+	t.Parallel()
+	b := newCLIBackend(t)
+	b.stallDown.Store(true)
+	b.stallUp.Store(true)
+	out := decodeResult(t, b, runCLISync(t, 45*time.Second, b, "--json", "--hide-ip", "-B", "-w40", "-l1", "-d24", "-u16"))
+	d, u := out.Download, out.Upload
+	for _, s := range []data.Speed{d, u} {
+		must(t, posSpeed(s) && s.Quality == "partial" && s.Failures == 1 && len(s.Warnings) > 0, "lost partial data: %+v", s)
+	}
+	must(t, d.DurationMS == u.DurationMS && d.Mbps <= 25 && u.Mbps <= 17, "different windows or cap exceeded: %+v %+v", d, u)
+}
+
 func TestCLIIntegrationModes(t *testing.T) {
+	t.Run("human_small_download", func(t *testing.T) {
+		t.Parallel()
+		b := newCLIBackend(t)
+		runHuman(t, b, []string{"-D", "-w40", "-d0.001"}, "Download: <0.01 Mbps (Used: <0.01 MB)")
+	})
+
 	for _, tc := range []struct {
 		name, ip, srvIP                       string
 		args                                  []string
@@ -376,6 +411,7 @@ func TestCLIIntegrationHTTPErrors(t *testing.T) {
 		{"download_503", []string{"-D", "--json"}, 503, 0, 0, 0, "503"},
 		{"upload_429", []string{"-U", "--json"}, 0, 429, 0, 0, "429"},
 		{"upload_503", []string{"-U", "--json"}, 0, 503, 0, 0, "503"},
+		{"upload_503_after_download", []string{"--json", "-l1", "-d5", "-w2"}, 0, 503, 0, 0, "503"},
 		{"trace_503_latency", []string{"-L", "--json"}, 0, 0, 0, 503, ""},
 		{"list_error_locations_503", []string{"--list"}, 0, 0, 503, 0, "location"},
 		{"list_json_error_locations_503", []string{"--list", "--json"}, 0, 0, 503, 0, "location"},

@@ -227,6 +227,9 @@ func PrintLatencyInfo(stats data.Stats, jsonOutput bool) error {
 	if stats.Method != "" {
 		method = fmt.Sprintf(" [%s]", stats.Method)
 	}
+	if stats.Failed > 0 {
+		method += fmt.Sprintf(" (%d successful, %d failed)", stats.Samples, stats.Failed)
+	}
 	_, err := fmt.Fprintf(os.Stdout, "%s Latency: %.2f ms (Jitter: %.2f ms, Min: %.2f ms, Max: %.2f ms)%s\n",
 		green("✓"),
 		stats.Value,
@@ -255,6 +258,9 @@ func ProgressReporter(name string, done <-chan struct{}, jsonOutput bool, render
 	for {
 		select {
 		case <-done:
+			if i > 0 {
+				fmt.Print("\r\033[K")
+			}
 			return
 		case <-ticker.C:
 			fmt.Printf("\r\033[K%s %s %s",
